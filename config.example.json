@@ -1,0 +1,43 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 5000,
+    "access_token": "",
+    "log_level": "INFO"
+  },
+  "cache": {
+    "enabled": true,
+    "db_path": "data/cache.db",
+    "ttl_seconds": 2592000
+  },
+  "request": {
+    "timeout_seconds": 25,
+    "max_retries": 1,
+    "temperature": 0.1,
+    "max_tokens": 512
+  },
+  "providers": [
+    {
+      "name": "bailian",
+      "label": "阿里云百炼",
+      "enabled": true,
+      "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "api_key": "sk-替换为你的阿里云百炼API_KEY",
+      "model": "deepseek-v3",
+      "supports_vision": false,
+      "enable_thinking": false,
+      "available_models": []
+    },
+    {
+      "name": "siliconflow",
+      "label": "硅基流动",
+      "enabled": true,
+      "base_url": "https://api.siliconflow.cn/v1",
+      "api_key": "sk-替换为你的硅基流动API_KEY",
+      "model": "deepseek-ai/DeepSeek-V3",
+      "supports_vision": false,
+      "enable_thinking": false,
+      "available_models": []
+    }
+  ]
+}

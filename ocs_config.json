@@ -1,0 +1,17 @@
+[
+  {
+    "name": "本地AI题库 (多线路+图片支持)",
+    "homepage": "http://127.0.0.1:5000/api/health",
+    "url": "http://127.0.0.1:5000/api/search",
+    "method": "post",
+    "type": "GM_xmlhttpRequest",
+    "responseType": "json",
+    "data": {
+      "title": "${title}",
+      "type": "${type}",
+      "options": "${options}",
+      "images": "${images}"
+    },
+    "handler": "return (res) => res.code === 1 && res.answer ? [res.question, res.answer] : undefined"
+  }
+]

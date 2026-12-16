@@ -1,0 +1,308 @@
+# -*- coding: utf-8 -*-
+"""
+Automated self-test suite for OCS AI Bridge.
+Spins up a mock OpenAI-compatible upstream server and a real BridgeService HTTP server,
+verifying:
+1. Single choice exact-text mapping
+2. Multiple choice with English acronyms (TCP/IP, CPU, DNA, HTML) - no letter corruption
+3. <think>...</think> tag stripping + markdown code fence stripping
+4. Judgement normalization
+5. Multi-blank completion joining with '#'
+6. Automatic failover from provider 1 (failing) to provider 2 (healthy)
+7. SQLite cache persistence and hit behavior
+8. Access token enforcement
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from server import BridgeService, create_handler_class
+
+
+class MockUpstreamState:
+    fail_first_provider = False
+    call_count = 0
+
+
+def make_mock_upstream_handler(provider_id: str):
+    class MockOpenAIHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            MockUpstreamState.call_count += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            user_prompt = body["messages"][-1]["content"]
+
+            if provider_id == "bailian" and MockUpstreamState.fail_first_provider:
+                self.send_response(503)
+                self.end_headers()
+                self.wfile.write(b'{"error": "upstream overloaded"}')
+                return
+
+            # Simulate realistic model outputs including <think> blocks and code fences
+            if "多选题" in user_prompt and "TCP/IP" in user_prompt:
+                reply = '<think>分析一下选项，A和C都是网络协议</think>\n```json\n{"choices": ["A", "C"]}\n```'
+            elif "单选题" in user_prompt:
+                reply = '{"choices": ["B"]}'
+            elif "判断题" in user_prompt:
+                reply = '{"answer": "true"}'
+            elif "填空题" in user_prompt:
+                reply = '{"answers": ["曹雪芹", "高鹗"]}'
+            else:
+                reply = '{"answer": "测试回答"}'
+
+            resp_data = json.dumps(
+                {"choices": [{"message": {"content": reply}}]},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp_data)))
+            self.end_headers()
+            self.wfile.write(resp_data)
+
+    return MockOpenAIHandler
+
+
+def http_json(url: str, payload=None, headers=None):
+    headers = headers or {}
+    data = None
+    method = "GET"
+    if payload is not None:
+        method = "POST"
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+
+def run_tests() -> None:
+    mock1 = ThreadingHTTPServer(("127.0.0.1", 0), make_mock_upstream_handler("bailian"))
+    mock2 = ThreadingHTTPServer(("127.0.0.1", 0), make_mock_upstream_handler("siliconflow"))
+    t1 = threading.Thread(target=mock1.serve_forever, daemon=True)
+    t2 = threading.Thread(target=mock2.serve_forever, daemon=True)
+    t1.start()
+    t2.start()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = os.path.join(tmpdir, "test_cache.db")
+        cfg = {
+            "server": {"host": "127.0.0.1", "port": 0, "access_token": "secret123"},
+            "cache": {"enabled": True, "db_path": db_path, "ttl_seconds": 3600},
+            "request": {"timeout_seconds": 5, "max_retries": 0, "temperature": 0.1, "max_tokens": 256},
+            "providers": [
+                {
+                    "name": "bailian",
+                    "label": "Mock Bailian",
+                    "enabled": True,
+                    "base_url": f"http://127.0.0.1:{mock1.server_port}/v1",
+                    "api_key": "sk-real-looking-bailian-key",
+                    "model": "deepseek-v3",
+                },
+                {
+                    "name": "siliconflow",
+                    "label": "Mock SiliconFlow",
+                    "enabled": True,
+                    "base_url": f"http://127.0.0.1:{mock2.server_port}/v1",
+                    "api_key": "sk-real-looking-silicon-key",
+                    "model": "deepseek-ai/DeepSeek-V3",
+                },
+            ],
+        }
+        logger = logging.getLogger("test_bridge")
+        logger.setLevel(logging.CRITICAL)
+        service = BridgeService(cfg, logger)
+        bridge = ThreadingHTTPServer(("127.0.0.1", 0), create_handler_class(service))
+        tb = threading.Thread(target=bridge.serve_forever, daemon=True)
+        tb.start()
+
+        base = f"http://127.0.0.1:{bridge.server_port}"
+        auth = {"X-Access-Token": "secret123"}
+
+        try:
+            # 1. Health check (no auth needed)
+            st, data = http_json(f"{base}/api/health")
+            assert st == 200 and data["status"] == "ok", f"Health failed: {data}"
+            assert len(data["active_providers"]) == 2
+
+            # 2. Auth enforcement
+            try:
+                http_json(f"{base}/api/search", payload={"title": "test"})
+                raise AssertionError("Expected 403 without token")
+            except urllib.error.HTTPError as e:
+                assert e.code == 403, f"Expected 403, got {e.code}"
+
+            # 3. Multiple choice with English acronyms + <think> stripping
+            st, res = http_json(
+                f"{base}/api/search",
+                payload={
+                    "title": "以下哪些属于常见网络协议？",
+                    "type": "multiple",
+                    "options": "A. TCP/IP\nB. CPU\nC. HTTP\nD. DNA",
+                },
+                headers=auth,
+            )
+            assert res["code"] == 1 and res["answer"] == "TCP/IP#HTTP", f"Multiple failed: {res}"
+            assert res["provider"] == "bailian" and res["cached"] is False
+
+            # 4. Cache hit test (should not increment upstream call_count)
+            before = MockUpstreamState.call_count
+            st, res2 = http_json(
+                f"{base}/api/search",
+                payload={
+                    "title": "以下哪些属于常见网络协议？",
+                    "type": "multiple",
+                    "options": "A. TCP/IP\nB. CPU\nC. HTTP\nD. DNA",
+                },
+                headers=auth,
+            )
+            assert res2["cached"] is True and res2["answer"] == "TCP/IP#HTTP"
+            assert MockUpstreamState.call_count == before, "Cache hit should not call upstream"
+
+            # 5. Single choice exact text
+            st, res3 = http_json(
+                f"{base}/api/search",
+                payload={
+                    "title": "中国的首都是？",
+                    "type": "single",
+                    "options": "A. 上海\nB. 北京\nC. 广州",
+                },
+                headers=auth,
+            )
+            assert res3["answer"] == "北京", f"Single failed: {res3}"
+
+            # 6. Judgement normalization
+            st, res4 = http_json(
+                f"{base}/api/search",
+                payload={"title": "地球是圆的。", "type": "judgement"},
+                headers=auth,
+            )
+            assert res4["answer"] == "正确", f"Judgement failed: {res4}"
+
+            # 7. Multi-blank completion
+            st, res5 = http_json(
+                f"{base}/api/search",
+                payload={"title": "《红楼梦》前八十回作者是___，后四十回续写者通常是___。", "type": "completion"},
+                headers=auth,
+            )
+            assert res5["answer"] == "曹雪芹#高鹗", f"Completion failed: {res5}"
+
+            # 8. Failover test: Bailian returns 503 -> automatically falls back to SiliconFlow
+            MockUpstreamState.fail_first_provider = True
+            st, res6 = http_json(
+                f"{base}/api/search",
+                payload={
+                    "title": "故障切换测试题",
+                    "type": "single",
+                    "options": "A. 选项一\nB. 选项二",
+                },
+                headers=auth,
+            )
+            assert res6["code"] == 1 and res6["provider"] == "siliconflow" and res6["answer"] == "选项二", f"Failover failed: {res6}"
+
+            # 9. Stats check
+            st, stats = http_json(f"{base}/api/stats", headers=auth)
+            assert stats["cache"]["entries"] == 5 and stats["cache"]["total_hits"] == 1, f"Stats failed: {stats}"
+
+            # 10. Cache CRUD (list, update, delete)
+            rows = service.cache.list_entries("首都")
+            assert len(rows) == 1, f"Expected 1 cache row, got {len(rows)}"
+            assert service.cache.update_answer(rows[0]["cache_key"], "北京市")
+            hit = service.cache.get("中国的首都是？", "single", "A. 上海\nB. 北京\nC. 广州")
+            assert hit and hit["answer"] == "北京市"
+            assert service.cache.delete_entry(rows[0]["cache_key"])
+            assert len(service.cache.list_entries("首都")) == 0
+
+            # 11. Multimodal vision routing + disable_thinking + token accounting
+            captured = []
+
+            def make_v_handler(tag, ret_model):
+                class VH(BaseHTTPRequestHandler):
+                    def log_message(self, *a):
+                        return
+
+                    def do_POST(self):
+                        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+                        captured.append((tag, body))
+                        resp = json.dumps({
+                            "model": ret_model,
+                            "choices": [{"message": {"content": '{"choices": ["B"]}'}}],
+                            "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+                        }).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(resp)))
+                        self.end_headers()
+                        self.wfile.write(resp)
+                return VH
+
+            m_text = ThreadingHTTPServer(("127.0.0.1", 0), make_v_handler("text_p", "deepseek-v4.1-flash-1214"))
+            m_vis = ThreadingHTTPServer(("127.0.0.1", 0), make_v_handler("vision_p", "deepseek-vl-real"))
+            threading.Thread(target=m_text.serve_forever, daemon=True).start()
+            threading.Thread(target=m_vis.serve_forever, daemon=True).start()
+            v_svc = BridgeService(
+                {
+                    "server": {"host": "127.0.0.1", "port": 0},
+                    "cache": {"enabled": True, "db_path": os.path.join(tmpdir, "v_cache.db"), "ttl_seconds": 3600},
+                    "request": {"timeout_seconds": 5, "max_retries": 0, "temperature": 0.1, "max_tokens": 256},
+                    "providers": [
+                        {
+                            "name": "text_fast", "label": "Text Fast", "enabled": True,
+                            "base_url": f"http://127.0.0.1:{m_text.server_port}/v1",
+                            "api_key": "sk-valid-key-111111", "model": "deepseek-v4.1-flash-1214",
+                            "supports_vision": False, "enable_thinking": False,
+                        },
+                        {
+                            "name": "vision_m", "label": "Vision", "enabled": True,
+                            "base_url": f"http://127.0.0.1:{m_vis.server_port}/v1",
+                            "api_key": "sk-valid-key-222222", "model": "deepseek-vl",
+                            "supports_vision": True, "enable_thinking": True,
+                        },
+                    ],
+                },
+                logger,
+            )
+            try:
+                r1 = v_svc.answer_question("纯文本题", "single", "A. 甲\nB. 乙", images="${images}")
+                assert r1["provider"] == "text_fast" and r1["usage"]["total_tokens"] == 120
+                assert captured[-1][0] == "text_p" and captured[-1][1].get("enable_thinking") is False
+
+                r2 = v_svc.answer_question("看图答题", "single", "A. 1\nB. 2", images=["data:image/png;base64,AAAA"])
+                assert r2["provider"] == "vision_m" and r2["used_vision"] is True
+                assert r2["returned_model"] == "deepseek-vl-real"
+                assert isinstance(captured[-1][1]["messages"][-1]["content"], list)
+                assert captured[-1][1]["messages"][-1]["content"][1]["type"] == "image_url"
+                assert v_svc.get_session_stats()["total_tokens"] == 240
+            finally:
+                if v_svc.cache:
+                    v_svc.cache.close()
+                m_text.shutdown()
+                m_text.server_close()
+                m_vis.shutdown()
+                m_vis.server_close()
+
+            print("ALL 11 AUTOMATED TESTS PASSED!")
+        finally:
+            bridge.shutdown()
+            bridge.server_close()
+            if service.cache:
+                service.cache.close()
+            mock1.shutdown()
+            mock1.server_close()
+            mock2.shutdown()
+            mock2.server_close()
+
+
+if __name__ == "__main__":
+    run_tests()
