@@ -171,12 +171,16 @@ class BridgeService:
 
         cache_cfg = config.get("cache", {})
         self.cache_enabled = bool(cache_cfg.get("enabled", True))
-        self.cache: Optional[SQLiteCache] = None
-        if self.cache_enabled:
-            db_rel = str(cache_cfg.get("db_path", "data/cache.db"))
-            db_path = db_rel if os.path.isabs(db_rel) else os.path.join(BASE_DIR, db_rel)
-            ttl = int(cache_cfg.get("ttl_seconds", 2592000))
-            self.cache = SQLiteCache(db_path=db_path, ttl_seconds=ttl)
+        db_rel = str(cache_cfg.get("db_path", "data/cache.db"))
+        db_path = db_rel if os.path.isabs(db_rel) else os.path.join(BASE_DIR, db_rel)
+        ttl = int(cache_cfg.get("ttl_seconds", 2592000))
+        self.store = SQLiteCache(db_path=db_path, ttl_seconds=ttl)
+        self.cache: Optional[SQLiteCache] = self.store if self.cache_enabled else None
+        # One-time backfill from existing bridge.log if usage_logs is empty
+        try:
+            self.store.import_from_log_if_empty(os.path.join(BASE_DIR, "logs", "bridge.log"))
+        except Exception:
+            pass
 
         self.providers: List[Dict[str, Any]] = []
         for p in config.get("providers", []):
@@ -327,6 +331,17 @@ class BridgeService:
                 with self._stats_lock:
                     self.session_stats["cache_hits"] += 1
                 elapsed = time.time() - t0
+                try:
+                    self.store.record_usage(
+                        provider=hit["provider"],
+                        model=hit["model"],
+                        qtype=norm_type,
+                        cached=True,
+                        used_vision=bool(norm_images),
+                        latency_ms=int(elapsed * 1000),
+                    )
+                except Exception:
+                    pass
                 self.logger.info(
                     "[缓存命中] (%s%s) %s -> %s (%.2fs | 0 Token)",
                     norm_type,
@@ -395,6 +410,20 @@ class BridgeService:
                     )
 
                 elapsed = time.time() - t0
+                try:
+                    self.store.record_usage(
+                        provider=provider["name"],
+                        model=returned_model or provider["model"],
+                        qtype=norm_type,
+                        cached=False,
+                        used_vision=bool(use_images),
+                        prompt_tokens=usage["prompt_tokens"],
+                        completion_tokens=usage["completion_tokens"],
+                        total_tokens=usage["total_tokens"],
+                        latency_ms=int(elapsed * 1000),
+                    )
+                except Exception:
+                    pass
                 model_note = provider["model"]
                 if returned_model and returned_model != provider["model"]:
                     model_note = f"{provider['model']} -> 实际:{returned_model}"
@@ -522,6 +551,7 @@ def create_handler_class(service: BridgeService):
                     {
                         "uptime_seconds": round(time.time() - service.started_at, 1),
                         "session": service.get_session_stats(),
+                        "usage_totals": service.store.get_today_and_all_tokens(),
                         "providers": [
                             {
                                 "name": p["name"],
@@ -535,6 +565,14 @@ def create_handler_class(service: BridgeService):
                         "cache": service.cache.stats() if service.cache else {"enabled": False},
                     }
                 )
+                return
+
+            if path == "/api/usage":
+                if not self._check_auth(query):
+                    return
+                rng = query.get("range", "30d")
+                prov = query.get("provider", "")
+                self._send_json(service.store.get_usage_summary(range_key=rng, provider_filter=prov))
                 return
 
             if path == "/api/search":
@@ -632,8 +670,8 @@ def run_server(config_path: str = DEFAULT_CONFIG_PATH) -> None:
         logger.info("收到退出信号，正在关闭服务...")
     finally:
         httpd.server_close()
-        if service.cache:
-            service.cache.close()
+        if service.store:
+            service.store.close()
 
 
 if __name__ == "__main__":

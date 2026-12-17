@@ -746,7 +746,7 @@ class BridgeGUIApp:
         self.status_var = tk.StringVar(value="● 未启动")
         self.endpoint_var = tk.StringVar(value="http://127.0.0.1:5000/api/search")
         self.cache_stat_var = tk.StringVar(value="缓存：0 条")
-        self.token_stat_var = tk.StringVar(value="本次 Token：0")
+        self.token_stat_var = tk.StringVar(value="今日 Token：0 | 累计：0")
 
         self.port_var = tk.StringVar(value="5000")
         self.temp_var = tk.StringVar(value="0.1")
@@ -754,6 +754,13 @@ class BridgeGUIApp:
         self.cache_enabled_var = tk.BooleanVar(value=True)
         self.test_type_var = tk.StringVar(value="single")
         self.cache_search_var = tk.StringVar()
+
+        # Usage statistics tab state
+        self.usage_range = "30d"
+        self.usage_provider_var = tk.StringVar(value="全部")
+        self.usage_range_btns: Dict[str, tk.Button] = {}
+        self.usage_daily_data: List[Dict[str, Any]] = []
+        self.usage_bar_rects: List[tuple] = []
 
     def _build_ui(self) -> None:
         header = tk.Frame(self.root, bg=self.bg_card, bd=0, highlightthickness=1, highlightbackground="#E5E7EB")
@@ -827,6 +834,7 @@ class BridgeGUIApp:
         self._build_providers_tab()
         self._build_logs_tab()
         self._build_cache_tab()
+        self._build_usage_tab()
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
     def _make_toolbar_btn(self, parent: tk.Widget, text: str, command) -> tk.Button:
@@ -1190,17 +1198,270 @@ class BridgeGUIApp:
         self.cache_tree.bind("<Double-1>", lambda _e: self._edit_selected_cache())
 
     def _on_tab_changed(self, _event=None) -> None:
-        if self.notebook.index("current") == 2:
+        idx = self.notebook.index("current")
+        if idx == 2:
             self._refresh_cache_table()
+        elif idx == 3:
+            self._refresh_usage_view()
+
+    def _build_usage_tab(self) -> None:
+        tab = ttk.Frame(self.notebook, style="Main.TFrame", padding=10)
+        self.notebook.add(tab, text="  用量统计  ")
+
+        # Filter bar (CC Switch style range pills + provider dropdown)
+        filter_bar = tk.Frame(tab, bg="#FFFFFF", highlightthickness=1, highlightbackground="#E5E7EB", padx=12, pady=8)
+        filter_bar.pack(fill="x", pady=(0, 8))
+
+        ranges = [
+            ("today", "当天"),
+            ("24h", "近 24 小时"),
+            ("7d", "近 7 天"),
+            ("14d", "近 14 天"),
+            ("30d", "近 30 天"),
+            ("all", "全部"),
+        ]
+        for key, text in ranges:
+            btn = tk.Button(
+                filter_bar,
+                text=text,
+                command=lambda k=key: self._set_usage_range(k),
+                relief="solid",
+                bd=1,
+                cursor="hand2",
+                font=("Microsoft YaHei UI", 9),
+                padx=10,
+                pady=3,
+            )
+            btn.pack(side="left", padx=(0, 5))
+            self.usage_range_btns[key] = btn
+
+        self._make_toolbar_btn(filter_bar, "🔄 刷新", self._refresh_usage_view).pack(side="right")
+        self.usage_prov_combo = ttk.Combobox(
+            filter_bar, textvariable=self.usage_provider_var, state="readonly", width=14, values=["全部"]
+        )
+        self.usage_prov_combo.pack(side="right", padx=(4, 8))
+        self.usage_prov_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_usage_view())
+        tk.Label(filter_bar, text="供应商：", bg="#FFFFFF", fg="#4B5563").pack(side="right")
+
+        # 4 KPI Cards Row
+        kpi_row = tk.Frame(tab, bg=self.bg_main)
+        kpi_row.pack(fill="x", pady=(0, 8))
+        for i in range(4):
+            kpi_row.columnconfigure(i, weight=1, uniform="kpi")
+
+        self.kpi_reqs_val = tk.StringVar(value="0")
+        self.kpi_reqs_sub = tk.StringVar(value="API 调用 0 次")
+        self.kpi_toks_val = tk.StringVar(value="0")
+        self.kpi_toks_sub = tk.StringVar(value="输入 0 / 输出 0")
+        self.kpi_hit_val = tk.StringVar(value="0.0%")
+        self.kpi_hit_sub = tk.StringVar(value="缓存命中 0 次")
+        self.kpi_lat_val = tk.StringVar(value="0.00 s")
+        self.kpi_lat_sub = tk.StringVar(value="仅统计 API 响应")
+
+        self._make_kpi_card(kpi_row, 0, "总请求数", self.kpi_reqs_val, self.kpi_reqs_sub, "#111827")
+        self._make_kpi_card(kpi_row, 1, "真实消耗 Tokens", self.kpi_toks_val, self.kpi_toks_sub, "#2563EB")
+        self._make_kpi_card(kpi_row, 2, "缓存命中率", self.kpi_hit_val, self.kpi_hit_sub, "#16A34A")
+        self._make_kpi_card(kpi_row, 3, "平均响应耗时", self.kpi_lat_val, self.kpi_lat_sub, "#7C3AED")
+
+        # Bar Chart Card ("Tokens · 按天")
+        chart_card = tk.Frame(tab, bg="#FFFFFF", highlightthickness=1, highlightbackground="#E5E7EB", padx=12, pady=8)
+        chart_card.pack(fill="x", pady=(0, 8))
+
+        chart_hdr = tk.Frame(chart_card, bg="#FFFFFF")
+        chart_hdr.pack(fill="x", pady=(0, 4))
+        tk.Label(
+            chart_hdr, text="Tokens · 按天", bg="#FFFFFF", fg="#111827",
+            font=("Microsoft YaHei UI", 10, "bold")
+        ).pack(side="left")
+        self.chart_hover_var = tk.StringVar(value="鼠标悬停柱状图可查看当日明细")
+        tk.Label(
+            chart_hdr, textvariable=self.chart_hover_var, bg="#FFFFFF", fg="#6B7280",
+            font=("Microsoft YaHei UI", 8)
+        ).pack(side="right")
+
+        self.usage_canvas = tk.Canvas(chart_card, height=170, bg="#FFFFFF", highlightthickness=0)
+        self.usage_canvas.pack(fill="x", expand=True)
+        self.usage_canvas.bind("<Configure>", lambda _e: self._draw_usage_chart())
+        self.usage_canvas.bind("<Motion>", self._on_chart_hover)
+        self.usage_canvas.bind("<Leave>", lambda _e: self.chart_hover_var.set("鼠标悬停柱状图可查看当日明细"))
+
+        # Provider / Model Breakdown Table
+        tbl_card = tk.Frame(tab, bg="#FFFFFF", highlightthickness=1, highlightbackground="#E5E7EB", padx=8, pady=6)
+        tbl_card.pack(fill="both", expand=True)
+
+        tk.Label(
+            tbl_card, text="供应商 / 模型用量明细", bg="#FFFFFF", fg="#111827",
+            font=("Microsoft YaHei UI", 9, "bold")
+        ).pack(anchor="w", padx=4, pady=(0, 4))
+
+        cols = ("provider", "model", "requests", "cache_hits", "total_tokens", "prompt_tokens", "completion_tokens")
+        self.usage_tree = ttk.Treeview(tbl_card, columns=cols, show="headings", selectmode="browse", height=5)
+        self.usage_tree.heading("provider", text="供应商")
+        self.usage_tree.heading("model", text="模型")
+        self.usage_tree.heading("requests", text="请求数")
+        self.usage_tree.heading("cache_hits", text="缓存命中")
+        self.usage_tree.heading("total_tokens", text="总 Tokens")
+        self.usage_tree.heading("prompt_tokens", text="输入 Tokens")
+        self.usage_tree.heading("completion_tokens", text="输出 Tokens")
+
+        self.usage_tree.column("provider", width=95, anchor="center", stretch=False)
+        self.usage_tree.column("model", width=230, anchor="w")
+        self.usage_tree.column("requests", width=75, anchor="center", stretch=False)
+        self.usage_tree.column("cache_hits", width=80, anchor="center", stretch=False)
+        self.usage_tree.column("total_tokens", width=105, anchor="e", stretch=False)
+        self.usage_tree.column("prompt_tokens", width=100, anchor="e", stretch=False)
+        self.usage_tree.column("completion_tokens", width=100, anchor="e", stretch=False)
+
+        ysb = ttk.Scrollbar(tbl_card, orient="vertical", command=self.usage_tree.yview)
+        self.usage_tree.configure(yscrollcommand=ysb.set)
+        ysb.pack(side="right", fill="y")
+        self.usage_tree.pack(side="left", fill="both", expand=True)
+
+        self._update_range_btn_styles()
+
+    def _make_kpi_card(
+        self, parent: tk.Widget, col: int, title: str, val_var: tk.StringVar, sub_var: tk.StringVar, val_color: str
+    ) -> None:
+        padx = (0, 6) if col < 3 else (0, 0)
+        card = tk.Frame(parent, bg="#FFFFFF", highlightthickness=1, highlightbackground="#E5E7EB", padx=12, pady=10)
+        card.grid(row=0, column=col, sticky="nsew", padx=padx)
+        tk.Label(card, text=title, bg="#FFFFFF", fg="#6B7280", font=("Microsoft YaHei UI", 8)).pack(anchor="w")
+        tk.Label(card, textvariable=val_var, bg="#FFFFFF", fg=val_color, font=("Microsoft YaHei UI", 15, "bold")).pack(anchor="w", pady=(2, 2))
+        tk.Label(card, textvariable=sub_var, bg="#FFFFFF", fg="#9CA3AF", font=("Microsoft YaHei UI", 8)).pack(anchor="w")
+
+    def _set_usage_range(self, range_key: str) -> None:
+        self.usage_range = range_key
+        self._update_range_btn_styles()
+        self._refresh_usage_view()
+
+    def _update_range_btn_styles(self) -> None:
+        for k, btn in self.usage_range_btns.items():
+            if k == self.usage_range:
+                btn.configure(bg="#2563EB", fg="#FFFFFF", activebackground="#1D4ED8", activeforeground="#FFFFFF")
+            else:
+                btn.configure(bg="#FFFFFF", fg="#374151", activebackground="#EFF6FF", activeforeground="#2563EB")
+
+    @staticmethod
+    def _fmt_tokens(n: int) -> str:
+        if n >= 1_000_000:
+            return f"{n / 1_000_000:.2f}M"
+        if n >= 10_000:
+            return f"{n / 10_000:.2f}万"
+        return f"{n:,}"
+
+    def _refresh_usage_view(self) -> None:
+        if not hasattr(self, "usage_tree"):
+            return
+        prov = self.usage_provider_var.get()
+        summary = self._with_cache(lambda c: c.get_usage_summary(range_key=self.usage_range, provider_filter=prov))
+        if not summary:
+            return
+
+        # Update provider dropdown choices
+        choices = ["全部"] + list(summary.get("providers", []))
+        self.usage_prov_combo["values"] = choices
+        if prov not in choices:
+            self.usage_provider_var.set("全部")
+
+        self.kpi_reqs_val.set(f"{summary['total_requests']:,}")
+        self.kpi_reqs_sub.set(f"API 调用 {summary['api_requests']:,} 次")
+        self.kpi_toks_val.set(self._fmt_tokens(summary["total_tokens"]))
+        self.kpi_toks_sub.set(
+            f"输入 {self._fmt_tokens(summary['prompt_tokens'])} / 输出 {self._fmt_tokens(summary['completion_tokens'])}"
+        )
+        self.kpi_hit_val.set(f"{summary['cache_hit_rate']:.1f}%")
+        self.kpi_hit_sub.set(f"缓存命中 {summary['cache_hits']:,} 次")
+        self.kpi_lat_val.set(f"{summary['avg_latency_ms'] / 1000.0:.2f} s")
+
+        self.usage_daily_data = summary.get("daily", [])
+        self._draw_usage_chart()
+
+        self.usage_tree.delete(*self.usage_tree.get_children())
+        for row in summary.get("by_model", []):
+            self.usage_tree.insert(
+                "",
+                "end",
+                values=(
+                    row["provider"],
+                    row["model"],
+                    f"{row['requests']:,}",
+                    f"{row['cache_hits']:,}",
+                    f"{row['total_tokens']:,}",
+                    f"{row['prompt_tokens']:,}",
+                    f"{row['completion_tokens']:,}",
+                ),
+            )
+
+    def _draw_usage_chart(self) -> None:
+        c = self.usage_canvas
+        c.delete("all")
+        self.usage_bar_rects = []
+
+        w = max(c.winfo_width(), 400)
+        h = max(c.winfo_height(), 150)
+        pad_l, pad_r, pad_t, pad_b = 54, 16, 14, 28
+        plot_w = max(w - pad_l - pad_r, 50)
+        plot_h = max(h - pad_t - pad_b, 40)
+
+        data = self.usage_daily_data
+        if not data:
+            c.create_text(w / 2, h / 2, text="暂无用量记录", fill="#9CA3AF", font=("Microsoft YaHei UI", 10))
+            return
+
+        max_tok = max((d["tokens"] for d in data), default=0)
+        y_top = max(max_tok, 100)
+
+        # Horizontal gridlines (3 levels: 0, 50%, 100%)
+        for frac in (0.0, 0.5, 1.0):
+            y = pad_t + plot_h * (1.0 - frac)
+            c.create_line(pad_l, y, w - pad_r, y, fill="#F3F4F6", width=1)
+            lbl = self._fmt_tokens(int(y_top * frac)) if frac > 0 else "0"
+            c.create_text(pad_l - 8, y, text=lbl, anchor="e", fill="#9CA3AF", font=("Consolas", 8))
+
+        n = len(data)
+        slot_w = plot_w / max(n, 1)
+        bar_w = max(min(slot_w * 0.62, 34), 4)
+        label_step = max(1, int(n / 10))
+
+        for i, item in enumerate(data):
+            cx = pad_l + slot_w * (i + 0.5)
+            x1 = cx - bar_w / 2
+            x2 = cx + bar_w / 2
+            tok = item["tokens"]
+            bh = (tok / y_top) * plot_h if y_top > 0 else 0
+            if tok > 0 and bh < 3:
+                bh = 3
+            y2 = pad_t + plot_h
+            y1 = y2 - bh
+
+            fill_col = "#38BDF8" if tok > 0 else "#E5E7EB"
+            if tok > 0:
+                c.create_rectangle(x1, y1, x2, y2, fill=fill_col, outline="")
+            else:
+                c.create_rectangle(x1, y2 - 1, x2, y2, fill="#E5E7EB", outline="")
+
+            self.usage_bar_rects.append((cx - slot_w / 2, cx + slot_w / 2, item))
+
+            if i % label_step == 0 or i == n - 1:
+                c.create_text(cx, y2 + 12, text=item["label"], fill="#6B7280", font=("Consolas", 8))
+
+    def _on_chart_hover(self, event) -> None:
+        x = event.x
+        for x1, x2, item in self.usage_bar_rects:
+            if x1 <= x <= x2:
+                self.chart_hover_var.set(
+                    f"{item['full_date']}  |  消耗：{item['tokens']:,} Token  |  请求：{item['requests']} 次（缓存命中 {item['cache_hits']} 次）"
+                )
+                return
+        self.chart_hover_var.set("鼠标悬停柱状图可查看当日明细")
 
     def _with_cache(self, fn: Callable[[SQLiteCache], Any]) -> Any:
-        if self.service and self.service.cache:
-            return fn(self.service.cache)
+        if self.service and self.service.store:
+            return fn(self.service.store)
         db_path = self._get_cache_db_path()
-        if not os.path.exists(db_path):
-            return None
         tmp = SQLiteCache(db_path=db_path)
         try:
+            tmp.import_from_log_if_empty(os.path.join(BASE_DIR, "logs", "bridge.log"))
             return fn(tmp)
         finally:
             tmp.close()
@@ -1319,8 +1580,8 @@ class BridgeGUIApp:
                     "暂无可用线路",
                     "请先点击某个提供商右侧的「编辑」，填入有效的 API 密钥并选好模型后再启动服务。",
                 )
-                if self.service.cache:
-                    self.service.cache.close()
+                if self.service.store:
+                    self.service.store.close()
                 self.service = None
                 return
 
@@ -1361,9 +1622,9 @@ class BridgeGUIApp:
             except Exception:
                 pass
             self.httpd = None
-        if self.service and self.service.cache:
+        if self.service and self.service.store:
             try:
-                self.service.cache.close()
+                self.service.store.close()
             except Exception:
                 pass
         self.service = None
@@ -1458,8 +1719,8 @@ class BridgeGUIApp:
                 summary = "\n\n".join(lines)
                 self.root.after(0, lambda: messagebox.showinfo("线路连通性测试结果", summary))
             finally:
-                if temp_svc.cache:
-                    temp_svc.cache.close()
+                if temp_svc.store:
+                    temp_svc.store.close()
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1522,20 +1783,18 @@ class BridgeGUIApp:
 
     def _refresh_status_counters(self, reschedule: bool = True) -> None:
         try:
-            if self.service:
-                if self.service.cache:
-                    st = self.service.cache.stats()
-                    self.cache_stat_var.set(f"缓存：{st['entries']} 条（命中 {st['total_hits']} 次）")
-                sess = self.service.get_session_stats()
-                self.token_stat_var.set(f"本次 Token：{sess['total_tokens']:,}")
-            else:
-                st = self._with_cache(lambda c: c.stats())
-                if st:
-                    self.cache_stat_var.set(f"缓存：{st['entries']} 条（命中 {st['total_hits']} 次）")
+            st = self._with_cache(lambda c: c.stats())
+            if st:
+                self.cache_stat_var.set(f"缓存：{st['entries']} 条（命中 {st['total_hits']} 次）")
+            totals = self._with_cache(lambda c: c.get_today_and_all_tokens())
+            if totals:
+                self.token_stat_var.set(
+                    f"今日 Token：{self._fmt_tokens(totals['today_tokens'])} | 累计：{self._fmt_tokens(totals['all_tokens'])}"
+                )
         except Exception:
             pass
         if reschedule:
-            self.root.after(2000, self._refresh_status_counters)
+            self.root.after(2500, self._refresh_status_counters)
 
     def _on_close(self) -> None:
         if self.is_running:
