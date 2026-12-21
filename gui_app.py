@@ -13,6 +13,7 @@ Features:
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import datetime
 import json
@@ -20,9 +21,11 @@ import logging
 import os
 import queue
 import re
+import struct
 import sys
 import threading
 import tkinter as tk
+import zlib
 from http.server import ThreadingHTTPServer
 from tkinter import messagebox, scrolledtext, ttk
 from typing import Any, Callable, Dict, List, Optional
@@ -89,6 +92,18 @@ PROVIDER_PRESETS: List[Dict[str, Any]] = [
         "supports_vision": True,
     },
 ]
+
+
+def make_solid_red_png_data_url(width: int = 32, height: int = 32) -> str:
+    """Generate a minimal solid-red PNG data URL (>= 32x32 so strict vision models like Qwen accept it)."""
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)  # 8-bit RGB
+    row = b"\x00" + (b"\xee\x22\x22" * width)
+    raw = zlib.compress(row * height, level=9)
+    png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", raw) + _chunk(b"IEND", b"")
+    return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
 
 
 def enable_windows_dpi_awareness() -> None:
@@ -345,8 +360,8 @@ class ProviderEditorDialog(tk.Toplevel):
         super().__init__(parent)
         self.is_edit = provider is not None
         self.title("编辑模型提供商" if self.is_edit else "添加模型提供商")
-        self.geometry("600x575")
-        self.minsize(540, 520)
+        self.geometry("600x635")
+        self.minsize(540, 575)
         self.configure(bg="#FFFFFF")
         self.transient(parent)
         self.grab_set()
@@ -359,7 +374,7 @@ class ProviderEditorDialog(tk.Toplevel):
 
         self.update_idletasks()
         px = parent.winfo_rootx() + max(0, (parent.winfo_width() - 600) // 2)
-        py = parent.winfo_rooty() + max(0, (parent.winfo_height() - 575) // 2)
+        py = parent.winfo_rooty() + max(0, (parent.winfo_height() - 635) // 2)
         self.geometry(f"+{px}+{py}")
 
         # Variables
@@ -370,6 +385,8 @@ class ProviderEditorDialog(tk.Toplevel):
         raw_key = str(self.orig_provider.get("api_key", ""))
         self.api_key_var = tk.StringVar(value="" if is_placeholder_key(raw_key) else raw_key)
         self.model_var = tk.StringVar(value=str(self.orig_provider.get("model", "")))
+        orig_temp = self.orig_provider.get("temperature", None)
+        self.temperature_var = tk.StringVar(value="" if orig_temp is None else str(orig_temp))
         self.enabled_var = tk.BooleanVar(value=bool(self.orig_provider.get("enabled", True)))
         self.vision_var = tk.BooleanVar(value=bool(self.orig_provider.get("supports_vision", False)))
         self.enable_thinking_var = tk.BooleanVar(value=bool(self.orig_provider.get("enable_thinking", False)))
@@ -464,7 +481,20 @@ class ProviderEditorDialog(tk.Toplevel):
         row_idx += 1
 
         self.model_combo = ttk.Combobox(body, textvariable=self.model_var, values=self.fetched_models)
-        self.model_combo.grid(row=row_idx, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+        self.model_combo.grid(row=row_idx, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        row_idx += 1
+
+        temp_row = tk.Frame(body, bg="#FFFFFF")
+        temp_row.grid(row=row_idx, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        tk.Label(
+            temp_row, text="独立温度 (Temperature)：", bg="#FFFFFF", fg="#374151",
+            font=("Microsoft YaHei UI", 9, "bold")
+        ).pack(side="left")
+        ttk.Entry(temp_row, textvariable=self.temperature_var, width=10).pack(side="left", padx=(4, 8))
+        tk.Label(
+            temp_row, text="留空=跟随全局 | auto=由模型默认 | 0.0~2.0",
+            bg="#FFFFFF", fg="#9CA3AF", font=("Microsoft YaHei UI", 8)
+        ).pack(side="left")
         row_idx += 1
 
         # Feature toggles card
@@ -598,6 +628,25 @@ class ProviderEditorDialog(tk.Toplevel):
             messagebox.showwarning("地址无效", "API 地址必须以 http:// 或 https:// 开头。", parent=self)
             return
 
+        raw_temp = self.temperature_var.get().strip()
+        prov_temp: Any = None
+        if raw_temp:
+            if raw_temp.lower() in ("auto", "none", "default"):
+                prov_temp = "auto"
+            else:
+                try:
+                    t_val = float(raw_temp)
+                    if not (0.0 <= t_val <= 2.0):
+                        raise ValueError("范围需在 0.0 ~ 2.0")
+                    prov_temp = t_val
+                except ValueError:
+                    messagebox.showwarning(
+                        "温度格式错误",
+                        "独立温度请留空（跟随全局）、填写 auto（不传该参数），或输入 0.0 ~ 2.0 之间的数字。",
+                        parent=self,
+                    )
+                    return
+
         result = {
             "name": pid,
             "label": label,
@@ -607,6 +656,7 @@ class ProviderEditorDialog(tk.Toplevel):
             "model": model,
             "supports_vision": bool(self.vision_var.get()),
             "enable_thinking": bool(self.enable_thinking_var.get()),
+            "temperature": prov_temp,
             "available_models": self.fetched_models,
         }
         self.on_save(result)
@@ -1000,6 +1050,13 @@ class BridgeGUIApp:
         if provider.get("enable_thinking"):
             tk.Label(
                 top_line, text=" 深度思考 ", bg="#FEF3C7", fg="#B45309",
+                font=("Microsoft YaHei UI", 8, "bold")
+            ).pack(side="left", padx=2)
+
+        prov_temp = provider.get("temperature", None)
+        if prov_temp is not None and str(prov_temp).strip() != "":
+            tk.Label(
+                top_line, text=f" 温度:{prov_temp} ", bg="#F3E8FF", fg="#7C3AED",
                 font=("Microsoft YaHei UI", 8, "bold")
             ).pack(side="left", padx=2)
 
@@ -1680,11 +1737,8 @@ class BridgeGUIApp:
                 if not temp_svc.providers:
                     self.root.after(0, lambda: messagebox.showwarning("无可用线路", "请先点击提供商的「编辑」填写 API 密钥。"))
                     return
-                # Tiny 1x1 red PNG for testing whether the model truly accepts multimodal image_url
-                probe_png = (
-                    "data:image/png;base64,"
-                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
-                )
+                # 32x32 solid-red PNG so strict vision models (e.g. Qwen requiring >10px) accept it cleanly
+                probe_png = make_solid_red_png_data_url(32, 32)
                 lines = []
                 for p in temp_svc.providers:
                     res = temp_svc.answer_question(

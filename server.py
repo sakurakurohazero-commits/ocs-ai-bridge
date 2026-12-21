@@ -194,6 +194,20 @@ class BridgeService:
                     p.get("label", ""),
                 )
                 continue
+            raw_temp = p.get("temperature", None)
+            prov_temp: Any = None
+            if isinstance(raw_temp, str):
+                rt = raw_temp.strip().lower()
+                if rt in ("auto", "none", "default"):
+                    prov_temp = "auto"
+                elif rt:
+                    try:
+                        prov_temp = float(rt)
+                    except ValueError:
+                        prov_temp = None
+            elif isinstance(raw_temp, (int, float)):
+                prov_temp = float(raw_temp)
+
             self.providers.append(
                 {
                     "name": str(p.get("name", "unnamed")).strip(),
@@ -203,6 +217,7 @@ class BridgeService:
                     "model": str(p.get("model", "")).strip(),
                     "supports_vision": bool(p.get("supports_vision", False)),
                     "enable_thinking": bool(p.get("enable_thinking", False)),
+                    "temperature": prov_temp,
                     "extra_body": p.get("extra_body") if isinstance(p.get("extra_body"), dict) else {},
                 }
             )
@@ -226,14 +241,26 @@ class BridgeService:
         thinking_on = bool(provider.get("enable_thinking", False))
         effective_max_tokens = max(self.max_tokens, 2048) if thinking_on else self.max_tokens
 
-        def build_payload(include_thinking_param: bool) -> Dict[str, Any]:
+        prov_temp = provider.get("temperature", None)
+        if prov_temp == "auto":
+            include_temp_param = False
+            effective_temp: Optional[float] = None
+        elif isinstance(prov_temp, (int, float)):
+            include_temp_param = True
+            effective_temp = float(prov_temp)
+        else:
+            include_temp_param = True
+            effective_temp = self.temperature
+
+        def build_payload(include_thinking_param: bool, with_temp: bool) -> Dict[str, Any]:
             p: Dict[str, Any] = {
                 "model": provider["model"],
                 "messages": messages,
-                "temperature": self.temperature,
                 "max_tokens": effective_max_tokens,
                 "stream": False,
             }
+            if with_temp and effective_temp is not None:
+                p["temperature"] = effective_temp
             if include_thinking_param:
                 p["enable_thinking"] = thinking_on
             if provider["extra_body"]:
@@ -246,7 +273,10 @@ class BridgeService:
         attempt = 0
         while attempt < attempts:
             attempt += 1
-            body = json.dumps(build_payload(include_thinking_param), ensure_ascii=False).encode("utf-8")
+            body = json.dumps(
+                build_payload(include_thinking_param, include_temp_param),
+                ensure_ascii=False,
+            ).encode("utf-8")
             req = urllib.request.Request(
                 url=url,
                 data=body,
@@ -288,6 +318,16 @@ class BridgeService:
                 # Auto-fallback if a third-party relay rejects 'enable_thinking'
                 if e.code == 400 and include_thinking_param and "enable_thinking" in err_body.lower():
                     include_thinking_param = False
+                    attempt -= 1
+                    continue
+                # Auto-fallback if a model (e.g., kimi-k3, o1/o3) rejects custom 'temperature'
+                if e.code == 400 and include_temp_param and "temperature" in err_body.lower():
+                    self.logger.info(
+                        "[%s/%s] 模型不支持自定义 temperature，已自动省略该参数重试",
+                        provider["name"],
+                        provider["model"],
+                    )
+                    include_temp_param = False
                     attempt -= 1
                     continue
                 last_err = RuntimeError(f"HTTP {e.code}: {err_body}")

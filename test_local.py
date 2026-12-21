@@ -292,7 +292,86 @@ def run_tests() -> None:
                 m_vis.shutdown()
                 m_vis.server_close()
 
-            print("ALL 11 AUTOMATED TESTS PASSED!")
+            # 12. Per-provider temperature override, "auto" omit, and HTTP 400 temperature auto-fallback
+            temp_captured = []
+
+            class TempStrictHandler(BaseHTTPRequestHandler):
+                def log_message(self, *a):
+                    return
+
+                def do_POST(self):
+                    body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+                    temp_captured.append(body)
+                    if body.get("model") == "kimi-k3.1-pro" and "temperature" in body:
+                        err = json.dumps({
+                            "error": {
+                                "message": "Parameter 'temperature'=0.1 is not supported for kimi-k3 model.",
+                                "code": "invalid_parameter_error",
+                            }
+                        }).encode("utf-8")
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err)))
+                        self.end_headers()
+                        self.wfile.write(err)
+                        return
+                    resp = json.dumps({
+                        "model": body.get("model"),
+                        "choices": [{"message": {"content": '{"choices": ["B"]}'}}],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60},
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+
+            m_temp = ThreadingHTTPServer(("127.0.0.1", 0), TempStrictHandler)
+            threading.Thread(target=m_temp.serve_forever, daemon=True).start()
+            t_svc = BridgeService(
+                {
+                    "server": {"host": "127.0.0.1", "port": 0},
+                    "cache": {"enabled": False, "db_path": os.path.join(tmpdir, "t_cache.db"), "ttl_seconds": 3600},
+                    "request": {"timeout_seconds": 5, "max_retries": 0, "temperature": 0.1, "max_tokens": 256},
+                    "providers": [
+                        {
+                            "name": "p_custom", "label": "Custom Temp", "enabled": True,
+                            "base_url": f"http://127.0.0.1:{m_temp.server_port}/v1",
+                            "api_key": "sk-valid-key-333333", "model": "qwen4-max",
+                            "temperature": 0.7,
+                        },
+                        {
+                            "name": "p_auto", "label": "Auto Temp", "enabled": True,
+                            "base_url": f"http://127.0.0.1:{m_temp.server_port}/v1",
+                            "api_key": "sk-valid-key-444444", "model": "glm-5.4",
+                            "temperature": "auto",
+                        },
+                        {
+                            "name": "p_kimi", "label": "Kimi Fallback", "enabled": True,
+                            "base_url": f"http://127.0.0.1:{m_temp.server_port}/v1",
+                            "api_key": "sk-valid-key-555555", "model": "kimi-k3.1-pro",
+                        },
+                    ],
+                },
+                logger,
+            )
+            try:
+                rt1 = t_svc.answer_question("测温度1", "single", "A. X\nB. Y", preferred_provider="p_custom")
+                assert rt1["code"] == 1 and temp_captured[-1].get("temperature") == 0.7
+
+                rt2 = t_svc.answer_question("测温度2", "single", "A. X\nB. Y", preferred_provider="p_auto")
+                assert rt2["code"] == 1 and "temperature" not in temp_captured[-1]
+
+                rt3 = t_svc.answer_question("测温度3", "single", "A. X\nB. Y", preferred_provider="p_kimi")
+                assert rt3["code"] == 1 and "temperature" not in temp_captured[-1]
+                assert temp_captured[-2].get("temperature") == 0.1
+            finally:
+                if t_svc.store:
+                    t_svc.store.close()
+                m_temp.shutdown()
+                m_temp.server_close()
+
+            print("ALL 12 AUTOMATED TESTS PASSED!")
         finally:
             bridge.shutdown()
             bridge.server_close()
