@@ -35,10 +35,12 @@ from server import (
     BASE_DIR,
     DEFAULT_CONFIG_PATH,
     BridgeService,
+    DailyFileHandler,
     create_handler_class,
     fetch_available_models,
     is_placeholder_key,
     load_config,
+    migrate_legacy_bridge_log,
 )
 
 
@@ -738,7 +740,11 @@ class BridgeGUIApp:
 
         log_dir = os.path.join(BASE_DIR, "logs")
         os.makedirs(log_dir, exist_ok=True)
-        fh = logging.FileHandler(os.path.join(log_dir, "bridge.log"), encoding="utf-8")
+        try:
+            migrate_legacy_bridge_log(log_dir)
+        except Exception:
+            pass
+        fh = DailyFileHandler(log_dir, prefix="bridge", encoding="utf-8", keep_days=30)
         fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S"))
         logger.addHandler(fh)
         return logger
@@ -875,7 +881,10 @@ class BridgeGUIApp:
             side="left", padx=6, pady=7
         )
         self._make_toolbar_btn(action_bar, "📄 打开配置文件", self.open_config_file).pack(
-            side="right", padx=14, pady=7
+            side="right", padx=(6, 14), pady=7
+        )
+        self._make_toolbar_btn(action_bar, "📁 在文件夹中打开", lambda: self.open_folder(BASE_DIR)).pack(
+            side="right", padx=6, pady=7
         )
 
         self.notebook = ttk.Notebook(self.root)
@@ -1164,6 +1173,13 @@ class BridgeGUIApp:
         except Exception as e:
             messagebox.showerror("打开失败", f"无法打开配置文件：\n{e}")
 
+    def open_folder(self, folder_path: str) -> None:
+        try:
+            os.makedirs(folder_path, exist_ok=True)
+            os.startfile(folder_path)
+        except Exception as e:
+            messagebox.showerror("打开失败", f"无法打开文件夹：\n{folder_path}\n{e}")
+
     def _build_logs_tab(self) -> None:
         tab = ttk.Frame(self.notebook, style="Main.TFrame", padding=10)
         self.notebook.add(tab, text="  实时日志 & 手动测题  ")
@@ -1197,6 +1213,9 @@ class BridgeGUIApp:
         log_top.pack(fill="x", pady=(0, 4))
         ttk.Label(log_top, text="所有搜题请求、视觉路由、缓存命中、真实模型名与 Token 消耗都会实时记录：", style="Muted.TLabel").pack(side="left")
         self._make_toolbar_btn(log_top, "清空日志", self.clear_log_box).pack(side="right")
+        self._make_toolbar_btn(
+            log_top, "📂 打开日志文件夹", lambda: self.open_folder(os.path.join(BASE_DIR, "logs"))
+        ).pack(side="right", padx=(0, 6))
 
         self.log_box = scrolledtext.ScrolledText(
             log_card,
@@ -1227,6 +1246,9 @@ class BridgeGUIApp:
         self._make_toolbar_btn(top, "🔄 刷新", self._refresh_cache_table).pack(side="left", padx=3)
         self._make_toolbar_btn(top, "✏️ 查看 / 修改答案", self._edit_selected_cache).pack(side="left", padx=3)
         self._make_toolbar_btn(top, "🗑 删除选中", self._delete_selected_cache).pack(side="left", padx=3)
+        self._make_toolbar_btn(
+            top, "📂 打开答题记录", lambda: self.open_folder(os.path.join(BASE_DIR, "records"))
+        ).pack(side="right", padx=3)
 
         table_wrap = tk.Frame(tab, bg="#FFFFFF", highlightthickness=1, highlightbackground="#E5E7EB")
         table_wrap.pack(fill="both", expand=True)

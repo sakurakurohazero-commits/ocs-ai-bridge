@@ -15,10 +15,12 @@ Features:
 
 from __future__ import annotations
 
+import datetime
 import hmac
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -36,6 +38,7 @@ from answer_engine import (
     parse_options,
 )
 from cache_store import SQLiteCache
+from records_store import append_daily_record
 
 
 if getattr(sys, "frozen", False):
@@ -45,10 +48,146 @@ else:
 DEFAULT_CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 
 
+class DailyFileHandler(logging.Handler):
+    """
+    Windows-safe daily log handler writing directly to `<prefix>_YYYY-MM-DD.log`.
+    Avoids rename-based rotation lock errors on Windows and rolls over at midnight.
+    """
+
+    def __init__(
+        self,
+        log_dir: str,
+        prefix: str = "bridge",
+        encoding: str = "utf-8",
+        keep_days: int = 30,
+    ):
+        super().__init__()
+        self.log_dir = log_dir
+        self.prefix = prefix
+        self.encoding = encoding
+        self.keep_days = max(0, int(keep_days))
+        self._current_date: Optional[str] = None
+        self._stream = None
+        os.makedirs(self.log_dir, exist_ok=True)
+
+    def _log_path_for(self, date_str: str) -> str:
+        return os.path.join(self.log_dir, f"{self.prefix}_{date_str}.log")
+
+    def _cleanup_old_logs(self, today: datetime.date) -> None:
+        if self.keep_days <= 0:
+            return
+        cutoff = today - datetime.timedelta(days=self.keep_days)
+        pat = re.compile(rf"^{re.escape(self.prefix)}_(\d{{4}}-\d{{2}}-\d{{2}})\.log$")
+        try:
+            for name in os.listdir(self.log_dir):
+                m = pat.match(name)
+                if not m:
+                    continue
+                try:
+                    file_date = datetime.date.fromisoformat(m.group(1))
+                except ValueError:
+                    continue
+                if file_date < cutoff:
+                    try:
+                        os.remove(os.path.join(self.log_dir, name))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    def _ensure_stream(self) -> None:
+        today = datetime.date.today()
+        date_str = today.strftime("%Y-%m-%d")
+        if self._stream is not None and self._current_date == date_str:
+            return
+        if self._stream is not None:
+            try:
+                self._stream.close()
+            except Exception:
+                pass
+            self._stream = None
+        os.makedirs(self.log_dir, exist_ok=True)
+        self._stream = open(self._log_path_for(date_str), "a", encoding=self.encoding)
+        self._current_date = date_str
+        self._cleanup_old_logs(today)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = self.format(record)
+            self.acquire()
+            try:
+                self._ensure_stream()
+                if self._stream is not None:
+                    self._stream.write(msg + "\n")
+                    self._stream.flush()
+            finally:
+                self.release()
+        except Exception:
+            self.handleError(record)
+
+    def close(self) -> None:
+        self.acquire()
+        try:
+            if self._stream is not None:
+                try:
+                    self._stream.close()
+                except Exception:
+                    pass
+                self._stream = None
+        finally:
+            self.release()
+        super().close()
+
+
+def migrate_legacy_bridge_log(log_dir: str, prefix: str = "bridge") -> List[str]:
+    """
+    Split a legacy monolithic `bridge.log` into daily `<prefix>_YYYY-MM-DD.log` files
+    and remove the old file once split succeeds. Uses atomic rename first so it never
+    duplicates lines if another process still holds a handle on `bridge.log`.
+    """
+    legacy_path = os.path.join(log_dir, f"{prefix}.log")
+    if not os.path.isfile(legacy_path):
+        return []
+
+    staging_path = os.path.join(log_dir, f"{prefix}.log.migrating")
+    try:
+        os.replace(legacy_path, staging_path)
+    except OSError:
+        return []
+
+    date_re = re.compile(r"^(\d{4}-\d{2}-\d{2})\s+\d{2}:\d{2}:\d{2}\b")
+    fallback_date = datetime.datetime.fromtimestamp(os.path.getmtime(staging_path)).strftime("%Y-%m-%d")
+    buckets: Dict[str, List[str]] = {}
+    current_date = fallback_date
+
+    with open(staging_path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            m = date_re.match(line)
+            if m:
+                current_date = m.group(1)
+            buckets.setdefault(current_date, []).append(line)
+
+    created_files: List[str] = []
+    for date_str, lines in sorted(buckets.items()):
+        target = os.path.join(log_dir, f"{prefix}_{date_str}.log")
+        with open(target, "a", encoding="utf-8") as out:
+            out.writelines(lines)
+        created_files.append(target)
+
+    try:
+        os.remove(staging_path)
+    except OSError:
+        pass
+    return created_files
+
+
 def setup_logging(log_level: str = "INFO") -> logging.Logger:
     log_dir = os.path.join(BASE_DIR, "logs")
     os.makedirs(log_dir, exist_ok=True)
-    log_file = os.path.join(log_dir, "bridge.log")
+    try:
+        migrate_legacy_bridge_log(log_dir)
+    except Exception:
+        pass
 
     logger = logging.getLogger("ocs_ai_bridge")
     logger.setLevel(getattr(logging, log_level.upper(), logging.INFO))
@@ -56,7 +195,7 @@ def setup_logging(log_level: str = "INFO") -> logging.Logger:
         fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S")
         ch = logging.StreamHandler(sys.stdout)
         ch.setFormatter(fmt)
-        fh = logging.FileHandler(log_file, encoding="utf-8")
+        fh = DailyFileHandler(log_dir, prefix="bridge", encoding="utf-8", keep_days=30)
         fh.setFormatter(fmt)
         logger.addHandler(ch)
         logger.addHandler(fh)
@@ -173,6 +312,8 @@ class BridgeService:
         self.cache_enabled = bool(cache_cfg.get("enabled", True))
         db_rel = str(cache_cfg.get("db_path", "data/cache.db"))
         db_path = db_rel if os.path.isabs(db_rel) else os.path.join(BASE_DIR, db_rel)
+        rec_rel = str(cache_cfg.get("records_dir", "records"))
+        self.records_dir = rec_rel if os.path.isabs(rec_rel) else os.path.join(BASE_DIR, rec_rel)
         ttl = int(cache_cfg.get("ttl_seconds", 2592000))
         self.store = SQLiteCache(db_path=db_path, ttl_seconds=ttl)
         self.cache: Optional[SQLiteCache] = self.store if self.cache_enabled else None
@@ -448,6 +589,19 @@ class BridgeService:
                         model=returned_model,
                         images=norm_images,
                     )
+
+                try:
+                    append_daily_record(
+                        records_dir=self.records_dir,
+                        question=question,
+                        qtype=norm_type,
+                        options=options,
+                        answer=final_answer,
+                        provider=provider["name"],
+                        model=returned_model or provider["model"],
+                    )
+                except Exception:
+                    pass
 
                 elapsed = time.time() - t0
                 try:

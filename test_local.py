@@ -99,7 +99,12 @@ def run_tests() -> None:
         db_path = os.path.join(tmpdir, "test_cache.db")
         cfg = {
             "server": {"host": "127.0.0.1", "port": 0, "access_token": "secret123"},
-            "cache": {"enabled": True, "db_path": db_path, "ttl_seconds": 3600},
+            "cache": {
+                "enabled": True,
+                "db_path": db_path,
+                "records_dir": os.path.join(tmpdir, "records"),
+                "ttl_seconds": 3600,
+            },
             "request": {"timeout_seconds": 5, "max_retries": 0, "temperature": 0.1, "max_tokens": 256},
             "providers": [
                 {
@@ -254,7 +259,12 @@ def run_tests() -> None:
             v_svc = BridgeService(
                 {
                     "server": {"host": "127.0.0.1", "port": 0},
-                    "cache": {"enabled": True, "db_path": os.path.join(tmpdir, "v_cache.db"), "ttl_seconds": 3600},
+                    "cache": {
+                        "enabled": True,
+                        "db_path": os.path.join(tmpdir, "v_cache.db"),
+                        "records_dir": os.path.join(tmpdir, "v_records"),
+                        "ttl_seconds": 3600,
+                    },
                     "request": {"timeout_seconds": 5, "max_retries": 0, "temperature": 0.1, "max_tokens": 256},
                     "providers": [
                         {
@@ -331,7 +341,12 @@ def run_tests() -> None:
             t_svc = BridgeService(
                 {
                     "server": {"host": "127.0.0.1", "port": 0},
-                    "cache": {"enabled": False, "db_path": os.path.join(tmpdir, "t_cache.db"), "ttl_seconds": 3600},
+                    "cache": {
+                        "enabled": False,
+                        "db_path": os.path.join(tmpdir, "t_cache.db"),
+                        "records_dir": os.path.join(tmpdir, "t_records"),
+                        "ttl_seconds": 3600,
+                    },
                     "request": {"timeout_seconds": 5, "max_retries": 0, "temperature": 0.1, "max_tokens": 256},
                     "providers": [
                         {
@@ -371,7 +386,48 @@ def run_tests() -> None:
                 m_temp.shutdown()
                 m_temp.server_close()
 
-            print("ALL 12 AUTOMATED TESTS PASSED!")
+            # Test 13: DailyFileHandler + legacy bridge.log daily splitting
+            import datetime
+            from server import DailyFileHandler, migrate_legacy_bridge_log
+
+            log_test_dir = os.path.join(tmpdir, "daily_logs")
+            os.makedirs(log_test_dir, exist_ok=True)
+            legacy_log = os.path.join(log_test_dir, "bridge.log")
+            with open(legacy_log, "w", encoding="utf-8") as f:
+                f.write("2026-12-17 10:00:00 [INFO] day1 line1\n")
+                f.write("continuation line\n")
+                f.write("2026-12-30 22:00:00 [INFO] day2 line1\n")
+
+            migrated = migrate_legacy_bridge_log(log_test_dir)
+            assert not os.path.exists(legacy_log)
+            assert len(migrated) == 2
+            day1_text = open(os.path.join(log_test_dir, "bridge_2026-12-17.log"), encoding="utf-8").read()
+            day2_text = open(os.path.join(log_test_dir, "bridge_2026-12-30.log"), encoding="utf-8").read()
+            assert "day1 line1" in day1_text and "continuation line" in day1_text
+            assert "day2 line1" in day2_text and "day1" not in day2_text
+
+            dh = DailyFileHandler(log_test_dir, prefix="bridge", keep_days=30)
+            dh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S"))
+            tlog = logging.getLogger("test_daily_handler")
+            tlog.setLevel(logging.INFO)
+            tlog.addHandler(dh)
+            tlog.info("daily handler test entry")
+            dh.close()
+            tlog.removeHandler(dh)
+
+            today_file = os.path.join(log_test_dir, f"bridge_{datetime.date.today().strftime('%Y-%m-%d')}.log")
+            assert os.path.isfile(today_file)
+            assert "daily handler test entry" in open(today_file, encoding="utf-8").read()
+
+            # Test 14: Daily Markdown question records (human & AI readable)
+            today_md = os.path.join(tmpdir, "records", f"questions_{datetime.date.today().strftime('%Y-%m-%d')}.md")
+            assert os.path.isfile(today_md), f"Expected daily record file: {today_md}"
+            md_content = open(today_md, encoding="utf-8").read()
+            assert "以下哪些属于常见网络协议？" in md_content
+            assert "**A.** TCP/IP" in md_content and "**C.** HTTP" in md_content
+            assert "`TCP/IP#HTTP`" in md_content
+
+            print("ALL 14 AUTOMATED TESTS PASSED!")
         finally:
             bridge.shutdown()
             bridge.server_close()
