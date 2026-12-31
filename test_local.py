@@ -427,7 +427,54 @@ def run_tests() -> None:
             assert "**A.** TCP/IP" in md_content and "**C.** HTTP" in md_content
             assert "`TCP/IP#HTTP`" in md_content
 
-            print("ALL 14 AUTOMATED TESTS PASSED!")
+            # Test 15: Retention & cleanup policies (cache TTL, daily logs, daily records)
+            import time
+            from cache_store import SQLiteCache
+            from records_store import cleanup_old_records
+
+            ret_dir = os.path.join(tmpdir, "retention_test")
+            os.makedirs(ret_dir, exist_ok=True)
+
+            # 15a: SQLiteCache purge_expired + ttl=0 never expires
+            rc = SQLiteCache(os.path.join(ret_dir, "ret.db"), ttl_seconds=86400)
+            try:
+                rc.set("old_q", "A", "single", "A. 1\nB. 2", "p", "m")
+                rc.set("new_q", "B", "single", "A. 1\nB. 2", "p", "m")
+                rc._conn.execute("UPDATE qa_cache SET created_at = ? WHERE question = 'old_q'", (time.time() - 100000,))
+                rc._conn.commit()
+                assert rc.purge_expired() == 1
+                assert rc.get("old_q", "single", "A. 1\nB. 2") is None
+                assert rc.get("new_q", "single", "A. 1\nB. 2") is not None
+                rc.ttl_seconds = 0
+                rc._conn.execute("UPDATE qa_cache SET created_at = ? WHERE question = 'new_q'", (time.time() - 9999999,))
+                rc._conn.commit()
+                assert rc.purge_expired() == 0
+                assert rc.get("new_q", "single", "A. 1\nB. 2") is not None
+            finally:
+                rc.close()
+
+            # 15b: DailyFileHandler.set_keep_days
+            old_day = (datetime.date.today() - datetime.timedelta(days=10)).strftime("%Y-%m-%d")
+            recent_day = (datetime.date.today() - datetime.timedelta(days=2)).strftime("%Y-%m-%d")
+            old_log = os.path.join(ret_dir, f"bridge_{old_day}.log")
+            recent_log = os.path.join(ret_dir, f"bridge_{recent_day}.log")
+            open(old_log, "w", encoding="utf-8").write("old\n")
+            open(recent_log, "w", encoding="utf-8").write("recent\n")
+            dh2 = DailyFileHandler(ret_dir, prefix="bridge", keep_days=0)
+            assert dh2.set_keep_days(3) == 1
+            assert not os.path.exists(old_log) and os.path.exists(recent_log)
+            dh2.close()
+
+            # 15c: cleanup_old_records
+            old_rec = os.path.join(ret_dir, f"questions_{old_day}.md")
+            recent_rec = os.path.join(ret_dir, f"questions_{recent_day}.md")
+            open(old_rec, "w", encoding="utf-8").write("# old\n")
+            open(recent_rec, "w", encoding="utf-8").write("# recent\n")
+            assert cleanup_old_records(ret_dir, 0) == 0 and os.path.exists(old_rec)
+            assert cleanup_old_records(ret_dir, 7) == 1
+            assert not os.path.exists(old_rec) and os.path.exists(recent_rec)
+
+            print("ALL 15 AUTOMATED TESTS PASSED!")
         finally:
             bridge.shutdown()
             bridge.server_close()

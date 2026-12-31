@@ -199,6 +199,15 @@ class SQLiteCache:
             self._conn.commit()
             return cur.rowcount > 0
 
+    def purge_expired(self) -> int:
+        if self.ttl_seconds <= 0:
+            return 0
+        cutoff = time.time() - self.ttl_seconds
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM qa_cache WHERE created_at <= ?", (cutoff,))
+            self._conn.commit()
+            return cur.rowcount
+
     def clear(self) -> int:
         with self._lock:
             cur = self._conn.execute("DELETE FROM qa_cache")

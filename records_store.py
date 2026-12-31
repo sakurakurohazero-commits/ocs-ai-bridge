@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime
 import os
+import re
 import threading
 import time
 from typing import Optional
@@ -36,6 +37,34 @@ def _format_options_md(options: str) -> str:
     return "\n".join(f"- {ln}" for ln in lines)
 
 
+def cleanup_old_records(records_dir: str, keep_days: int) -> int:
+    """Delete `questions_YYYY-MM-DD.md` files older than `keep_days` (<=0 keeps forever)."""
+    days = max(0, int(keep_days or 0))
+    if days <= 0 or not os.path.isdir(records_dir):
+        return 0
+    cutoff = datetime.date.today() - datetime.timedelta(days=days)
+    pat = re.compile(r"^questions_(\d{4}-\d{2}-\d{2})\.md$")
+    removed = 0
+    try:
+        for name in os.listdir(records_dir):
+            m = pat.match(name)
+            if not m:
+                continue
+            try:
+                file_date = datetime.date.fromisoformat(m.group(1))
+            except ValueError:
+                continue
+            if file_date < cutoff:
+                try:
+                    os.remove(os.path.join(records_dir, name))
+                    removed += 1
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return removed
+
+
 def append_daily_record(
     records_dir: str,
     question: str,
@@ -45,6 +74,7 @@ def append_daily_record(
     provider: str = "",
     model: str = "",
     created_at: Optional[float] = None,
+    keep_days: int = 0,
 ) -> str:
     """
     Append one answered question to `<records_dir>/questions_YYYY-MM-DD.md`.
@@ -84,5 +114,7 @@ def append_daily_record(
             if need_header:
                 f.write(f"# AI 答题记录 ({date_str})\n\n")
             f.write(block)
+        if need_header and keep_days > 0:
+            cleanup_old_records(records_dir, keep_days)
 
     return file_path

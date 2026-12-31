@@ -38,7 +38,7 @@ from answer_engine import (
     parse_options,
 )
 from cache_store import SQLiteCache
-from records_store import append_daily_record
+from records_store import append_daily_record, cleanup_old_records
 
 
 if getattr(sys, "frozen", False):
@@ -73,11 +73,12 @@ class DailyFileHandler(logging.Handler):
     def _log_path_for(self, date_str: str) -> str:
         return os.path.join(self.log_dir, f"{self.prefix}_{date_str}.log")
 
-    def _cleanup_old_logs(self, today: datetime.date) -> None:
+    def _cleanup_old_logs(self, today: datetime.date) -> int:
         if self.keep_days <= 0:
-            return
+            return 0
         cutoff = today - datetime.timedelta(days=self.keep_days)
         pat = re.compile(rf"^{re.escape(self.prefix)}_(\d{{4}}-\d{{2}}-\d{{2}})\.log$")
+        removed = 0
         try:
             for name in os.listdir(self.log_dir):
                 m = pat.match(name)
@@ -90,10 +91,20 @@ class DailyFileHandler(logging.Handler):
                 if file_date < cutoff:
                     try:
                         os.remove(os.path.join(self.log_dir, name))
+                        removed += 1
                     except OSError:
                         pass
         except OSError:
             pass
+        return removed
+
+    def set_keep_days(self, keep_days: int) -> int:
+        self.acquire()
+        try:
+            self.keep_days = max(0, int(keep_days or 0))
+            return self._cleanup_old_logs(datetime.date.today())
+        finally:
+            self.release()
 
     def _ensure_stream(self) -> None:
         today = datetime.date.today()
@@ -181,7 +192,7 @@ def migrate_legacy_bridge_log(log_dir: str, prefix: str = "bridge") -> List[str]
     return created_files
 
 
-def setup_logging(log_level: str = "INFO") -> logging.Logger:
+def setup_logging(log_level: str = "INFO", keep_days: int = 30) -> logging.Logger:
     log_dir = os.path.join(BASE_DIR, "logs")
     os.makedirs(log_dir, exist_ok=True)
     try:
@@ -195,7 +206,7 @@ def setup_logging(log_level: str = "INFO") -> logging.Logger:
         fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S")
         ch = logging.StreamHandler(sys.stdout)
         ch.setFormatter(fmt)
-        fh = DailyFileHandler(log_dir, prefix="bridge", encoding="utf-8", keep_days=30)
+        fh = DailyFileHandler(log_dir, prefix="bridge", encoding="utf-8", keep_days=keep_days)
         fh.setFormatter(fmt)
         logger.addHandler(ch)
         logger.addHandler(fh)
@@ -314,9 +325,16 @@ class BridgeService:
         db_path = db_rel if os.path.isabs(db_rel) else os.path.join(BASE_DIR, db_rel)
         rec_rel = str(cache_cfg.get("records_dir", "records"))
         self.records_dir = rec_rel if os.path.isabs(rec_rel) else os.path.join(BASE_DIR, rec_rel)
+        self.records_keep_days = max(0, int(cache_cfg.get("records_keep_days", 0) or 0))
         ttl = int(cache_cfg.get("ttl_seconds", 2592000))
         self.store = SQLiteCache(db_path=db_path, ttl_seconds=ttl)
         self.cache: Optional[SQLiteCache] = self.store if self.cache_enabled else None
+        try:
+            self.store.purge_expired()
+            if self.records_keep_days > 0:
+                cleanup_old_records(self.records_dir, self.records_keep_days)
+        except Exception:
+            pass
         # One-time backfill from existing bridge.log if usage_logs is empty
         try:
             self.store.import_from_log_if_empty(os.path.join(BASE_DIR, "logs", "bridge.log"))
@@ -599,6 +617,7 @@ class BridgeService:
                         answer=final_answer,
                         provider=provider["name"],
                         model=returned_model or provider["model"],
+                        keep_days=self.records_keep_days,
                     )
                 except Exception:
                     pass
@@ -825,7 +844,11 @@ def create_handler_class(service: BridgeService):
 
 def run_server(config_path: str = DEFAULT_CONFIG_PATH) -> None:
     config = load_config(config_path)
-    logger = setup_logging(str(config.get("server", {}).get("log_level", "INFO")))
+    srv_cfg = config.get("server", {})
+    logger = setup_logging(
+        str(srv_cfg.get("log_level", "INFO")),
+        keep_days=int(srv_cfg.get("log_keep_days", 30) or 0),
+    )
     service = BridgeService(config, logger)
 
     if service.host == "0.0.0.0":

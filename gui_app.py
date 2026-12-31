@@ -31,6 +31,7 @@ from tkinter import messagebox, scrolledtext, ttk
 from typing import Any, Callable, Dict, List, Optional
 
 from cache_store import SQLiteCache
+from records_store import cleanup_old_records
 from server import (
     BASE_DIR,
     DEFAULT_CONFIG_PATH,
@@ -94,6 +95,39 @@ PROVIDER_PRESETS: List[Dict[str, Any]] = [
         "supports_vision": True,
     },
 ]
+
+
+RETENTION_OPTIONS: List[tuple] = [
+    ("每天 (1天)", 1),
+    ("每3天", 3),
+    ("每7天", 7),
+    ("每30天", 30),
+    ("不清理", 0),
+]
+RETENTION_LABELS: List[str] = [label for label, _ in RETENTION_OPTIONS]
+
+
+def _days_to_retention_label(days: int) -> str:
+    d = max(0, int(days or 0))
+    for label, val in RETENTION_OPTIONS:
+        if val == d:
+            return label
+    if d == 0:
+        return "不清理"
+    if d <= 1:
+        return "每天 (1天)"
+    if d <= 3:
+        return "每3天"
+    if d <= 7:
+        return "每7天"
+    return "每30天"
+
+
+def _retention_label_to_days(label: str, default: int = 30) -> int:
+    for text, val in RETENTION_OPTIONS:
+        if text == label:
+            return val
+    return default
 
 
 def make_solid_red_png_data_url(width: int = 32, height: int = 32) -> str:
@@ -683,11 +717,12 @@ class BridgeGUIApp:
         self.root.configure(bg=self.bg_main)
         self._configure_styles()
 
-        self.log_queue: queue.Queue = queue.Queue()
-        self.logger = self._setup_logger()
-
         self.config_path = DEFAULT_CONFIG_PATH
         self.config: Dict[str, Any] = self._load_or_default_config()
+
+        self.log_queue: queue.Queue = queue.Queue()
+        self.file_log_handler: Optional[DailyFileHandler] = None
+        self.logger = self._setup_logger()
 
         self.service: Optional[BridgeService] = None
         self.httpd: Optional[ThreadingHTTPServer] = None
@@ -744,8 +779,10 @@ class BridgeGUIApp:
             migrate_legacy_bridge_log(log_dir)
         except Exception:
             pass
-        fh = DailyFileHandler(log_dir, prefix="bridge", encoding="utf-8", keep_days=30)
+        keep_days = int(self.config.get("server", {}).get("log_keep_days", 30) or 0)
+        fh = DailyFileHandler(log_dir, prefix="bridge", encoding="utf-8", keep_days=keep_days)
         fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S"))
+        self.file_log_handler = fh
         logger.addHandler(fh)
         return logger
 
@@ -808,6 +845,9 @@ class BridgeGUIApp:
         self.temp_var = tk.StringVar(value="0.1")
         self.timeout_var = tk.StringVar(value="25")
         self.cache_enabled_var = tk.BooleanVar(value=True)
+        self.cache_keep_var = tk.StringVar(value="每30天")
+        self.log_keep_var = tk.StringVar(value="每30天")
+        self.records_keep_var = tk.StringVar(value="不清理")
         self.test_type_var = tk.StringVar(value="single")
         self.cache_search_var = tk.StringVar()
 
@@ -951,6 +991,24 @@ class BridgeGUIApp:
             padx=14,
             pady=5,
         ).pack(side="right")
+
+        retention_row = tk.Frame(bottom_card, bg="#FFFFFF")
+        retention_row.pack(fill="x", padx=12, pady=(0, 8))
+
+        ttk.Label(retention_row, text="缓存保留：", style="Card.TLabel").pack(side="left")
+        ttk.Combobox(
+            retention_row, textvariable=self.cache_keep_var, values=RETENTION_LABELS, state="readonly", width=10
+        ).pack(side="left", padx=(0, 14))
+
+        ttk.Label(retention_row, text="日志保留：", style="Card.TLabel").pack(side="left")
+        ttk.Combobox(
+            retention_row, textvariable=self.log_keep_var, values=RETENTION_LABELS, state="readonly", width=10
+        ).pack(side="left", padx=(0, 14))
+
+        ttk.Label(retention_row, text="答题记录保留：", style="Card.TLabel").pack(side="left")
+        ttk.Combobox(
+            retention_row, textvariable=self.records_keep_var, values=RETENTION_LABELS, state="readonly", width=10
+        ).pack(side="left")
 
         scroll_wrap = tk.Frame(outer, bg=self.bg_main)
         scroll_wrap.pack(side="top", fill="both", expand=True)
@@ -1602,6 +1660,11 @@ class BridgeGUIApp:
         self.temp_var.set(str(req.get("temperature", 0.1)))
         self.timeout_var.set(str(req.get("timeout_seconds", 25)))
         self.cache_enabled_var.set(bool(cache.get("enabled", True)))
+        ttl_sec = int(cache.get("ttl_seconds", 2592000) or 0)
+        cache_days = 0 if ttl_sec <= 0 else max(1, round(ttl_sec / 86400))
+        self.cache_keep_var.set(_days_to_retention_label(cache_days))
+        self.log_keep_var.set(_days_to_retention_label(int(srv.get("log_keep_days", 30) or 0)))
+        self.records_keep_var.set(_days_to_retention_label(int(cache.get("records_keep_days", 0) or 0)))
         self.endpoint_var.set(f"http://127.0.0.1:{srv.get('port', 5000)}/api/search")
 
     def save_general_settings(self) -> None:
@@ -1615,12 +1678,28 @@ class BridgeGUIApp:
             messagebox.showerror("参数错误", f"请检查服务参数：\n{e}")
             return
 
+        cache_days = _retention_label_to_days(self.cache_keep_var.get(), default=30)
+        log_days = _retention_label_to_days(self.log_keep_var.get(), default=30)
+        records_days = _retention_label_to_days(self.records_keep_var.get(), default=0)
+
         self.config.setdefault("server", {})["host"] = "127.0.0.1"
         self.config["server"]["port"] = port
+        self.config["server"]["log_keep_days"] = log_days
         self.config.setdefault("request", {})["temperature"] = temp
         self.config["request"]["timeout_seconds"] = timeout
         self.config.setdefault("cache", {})["enabled"] = bool(self.cache_enabled_var.get())
+        self.config["cache"]["ttl_seconds"] = cache_days * 86400 if cache_days > 0 else 0
+        self.config["cache"]["records_keep_days"] = records_days
+
+        if self.file_log_handler is not None:
+            self.file_log_handler.set_keep_days(log_days)
+        if records_days > 0:
+            rec_rel = str(self.config["cache"].get("records_dir", "records"))
+            rec_dir = rec_rel if os.path.isabs(rec_rel) else os.path.join(BASE_DIR, rec_rel)
+            cleanup_old_records(rec_dir, records_days)
+
         self._persist_and_reload(silent=False)
+        self._refresh_cache_table()
 
     def _persist_and_reload(self, silent: bool = True) -> bool:
         try:
