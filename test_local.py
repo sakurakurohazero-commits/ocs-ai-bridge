@@ -474,7 +474,38 @@ def run_tests() -> None:
             assert cleanup_old_records(ret_dir, 7) == 1
             assert not os.path.exists(old_rec) and os.path.exists(recent_rec)
 
-            print("ALL 15 AUTOMATED TESTS PASSED!")
+            # Test 16: Chaoxing split-line options ("A.\nText\nB.\nText") & exact answer mapping
+            from answer_engine import parse_options, extract_final_answer
+
+            cx_opts = parse_options("A.\n创业是一种技能\nB.\n创业是一种活动\nC.\n创业是一种态度\nD.\n创业是一种精神")
+            assert [(o.letter, o.text) for o in cx_opts] == [
+                ("A", "创业是一种技能"),
+                ("B", "创业是一种活动"),
+                ("C", "创业是一种态度"),
+                ("D", "创业是一种精神"),
+            ], f"Unexpected split-line parse: {cx_opts}"
+            cx_ans = extract_final_answer('{"choices": ["B", "C", "D"]}', "multiple", cx_opts)
+            assert cx_ans == "创业是一种活动#创业是一种态度#创业是一种精神", f"Unexpected answer: {cx_ans}"
+
+            cx_judge = parse_options("A.\n错\nB.\n对")
+            assert [(o.letter, o.text) for o in cx_judge] == [("A", "错"), ("B", "对")]
+
+            # Edge cases from real Chaoxing questions: English "A "/"I " starts & "A、B、C三项"
+            en_opts = parse_options("A new apartment.\nA film ticket.\nI have worked here.")
+            assert [(o.letter, o.text) for o in en_opts] == [
+                ("A", "A new apartment."),
+                ("B", "A film ticket."),
+                ("C", "I have worked here."),
+            ]
+            cn_opts = parse_options("图表\n文字\n数字\nA、B、C三项")
+            assert [(o.letter, o.text) for o in cn_opts] == [
+                ("A", "图表"),
+                ("B", "文字"),
+                ("C", "数字"),
+                ("D", "A、B、C三项"),
+            ]
+
+            print("ALL 16 AUTOMATED TESTS PASSED!")
         finally:
             bridge.shutdown()
             bridge.server_close()

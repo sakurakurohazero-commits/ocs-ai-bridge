@@ -20,7 +20,10 @@ from typing import Any, List, Optional, Tuple
 
 
 OPTION_PREFIX_RE = re.compile(
-    r"^\s*(?:[\(\[（【]?\s*([A-Ja-j])\s*[\)\]）】]?[\.、:：\s]+|([A-Ja-j])[\.、:：]\s*)"
+    r"^\s*(?:[\(\[（【]\s*([A-Ja-j])\s*[\)\]）】]\s*[\.、:：]?\s*|([A-Ja-j])\s*[\.、:：]\s*)"
+)
+STANDALONE_OPTION_LABEL_RE = re.compile(
+    r"^\s*(?:[\(\[（【]\s*([A-Ja-j])\s*[\)\]）】]\s*[\.、:：]?|([A-Ja-j])\s*[\.、:：])\s*$"
 )
 THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.IGNORECASE | re.DOTALL)
@@ -57,6 +60,11 @@ def normalize_qtype(raw_type: str) -> str:
 def parse_options(options_raw: str) -> List[ParsedOption]:
     """
     Parse raw options text (newline separated or JSON list) into (letter, clean_text) pairs.
+
+    Handles all common LMS formats cleanly:
+    1. Chaoxing split-line format: "A.\\n选项内容\\nB.\\n选项内容"
+    2. Single-line prefixed format: "A. 选项内容\\nB. 选项内容" (including multi-line continuations)
+    3. Unprefixed plain lines: "选项1\\n选项2\\n选项3"
     """
     if not options_raw:
         return []
@@ -68,26 +76,77 @@ def parse_options(options_raw: str) -> List[ParsedOption]:
         try:
             parsed = json.loads(raw)
             if isinstance(parsed, list):
-                lines = [str(item).strip() for item in parsed if str(item).strip()]
+                for item in parsed:
+                    for sub in str(item).splitlines():
+                        s = sub.strip()
+                        if s:
+                            lines.append(s)
         except json.JSONDecodeError:
             pass
 
     if not lines:
         lines = [line.strip() for line in raw.splitlines() if line.strip()]
 
-    result: List[ParsedOption] = []
+    if not lines:
+        return []
+
+    # Check whether the input uses explicit option labels (either standalone "A." or inline "A. xxx")
+    def _match_label(line: str) -> Tuple[Optional[str], str, bool]:
+        """Return (letter_or_None, remainder_text, is_standalone_label)."""
+        m_alone = STANDALONE_OPTION_LABEL_RE.match(line)
+        if m_alone:
+            letter = (m_alone.group(1) or m_alone.group(2) or "").upper()
+            return letter, "", True
+        m_pref = OPTION_PREFIX_RE.match(line)
+        if m_pref:
+            letter = (m_pref.group(1) or m_pref.group(2) or "").upper()
+            rest = line[m_pref.end():].strip()
+            return letter, rest, (rest == "")
+        return None, line, False
+
+    matched_letters = [_match_label(ln)[0] for ln in lines]
+    distinct_labels = [x for x in dict.fromkeys(l for l in matched_letters if l is not None)]
+    has_explicit_labels = len(distinct_labels) >= 2 and "A" in distinct_labels and "B" in distinct_labels
+
     letters = "ABCDEFGHIJ"
+    result: List[ParsedOption] = []
+
+    if has_explicit_labels:
+        current_letter: Optional[str] = None
+        current_parts: List[str] = []
+
+        def _flush() -> None:
+            nonlocal current_letter, current_parts
+            if current_letter is not None:
+                text = " ".join(p for p in current_parts if p).strip()
+                if text:
+                    result.append(ParsedOption(letter=current_letter, text=text))
+            current_letter = None
+            current_parts = []
+
+        for line in lines:
+            letter, rest, is_standalone = _match_label(line)
+            if letter is not None:
+                _flush()
+                current_letter = letter
+                if not is_standalone and rest:
+                    current_parts.append(rest)
+            else:
+                if current_letter is None:
+                    # Leading unprefixed line before any labeled option
+                    idx = len(result)
+                    if idx < len(letters):
+                        result.append(ParsedOption(letter=letters[idx], text=line))
+                else:
+                    current_parts.append(line)
+        _flush()
+        return result[: len(letters)]
+
+    # Plain unprefixed lines: one option per line
     for idx, line in enumerate(lines):
         if idx >= len(letters):
             break
-        match = OPTION_PREFIX_RE.match(line)
-        if match:
-            letter = (match.group(1) or match.group(2) or letters[idx]).upper()
-            clean_text = line[match.end():].strip() or line.strip()
-        else:
-            letter = letters[idx]
-            clean_text = line.strip()
-        result.append(ParsedOption(letter=letter, text=clean_text))
+        result.append(ParsedOption(letter=letters[idx], text=line.strip()))
     return result
 
 
