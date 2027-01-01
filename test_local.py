@@ -505,7 +505,150 @@ def run_tests() -> None:
                 ("D", "A、B、C三项"),
             ]
 
-            print("ALL 16 AUTOMATED TESTS PASSED!")
+            # Test 17: Concurrent identical requests deduplication (in-flight coalescing)
+            slow_calls = {"count": 0}
+
+            class SlowMockHandler(BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    return
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0"))
+                    _ = self.rfile.read(length)
+                    slow_calls["count"] += 1
+                    time.sleep(0.25)
+                    resp = {
+                        "id": "slow-1",
+                        "model": "slow-model",
+                        "choices": [{"message": {"content": '{"choices": ["B"]}'}}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                    }
+                    raw = json.dumps(resp).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            slow_srv = ThreadingHTTPServer(("127.0.0.1", 0), SlowMockHandler)
+            slow_port = slow_srv.server_address[1]
+            threading.Thread(target=slow_srv.serve_forever, daemon=True).start()
+            try:
+                dedup_cfg = {
+                    "server": {"host": "127.0.0.1", "port": 0, "access_token": ""},
+                    "request": {"timeout_seconds": 5, "max_retries": 0, "temperature": 0.1, "max_tokens": 64},
+                    "cache": {
+                        "enabled": True,
+                        "db_path": os.path.join(tmpdir, "dedup.db"),
+                        "records_dir": os.path.join(tmpdir, "dedup_records"),
+                        "ttl_seconds": 3600,
+                    },
+                    "providers": [
+                        {
+                            "name": "slow-p",
+                            "label": "Slow",
+                            "enabled": True,
+                            "base_url": f"http://127.0.0.1:{slow_port}/v1",
+                            "api_key": "sk-slow-1234567890",
+                            "model": "slow-model",
+                        }
+                    ],
+                }
+                dedup_svc = BridgeService(dedup_cfg, logger)
+                results = []
+
+                def worker():
+                    results.append(
+                        dedup_svc.answer_question("并发去重测试题", "single", "A. 错\nB. 对")
+                    )
+
+                t1 = threading.Thread(target=worker)
+                t2 = threading.Thread(target=worker)
+                t1.start()
+                time.sleep(0.03)
+                t2.start()
+                t1.join()
+                t2.join()
+                assert len(results) == 2
+                assert all(r.get("code") == 1 and r.get("answer") == "对" for r in results), results
+                assert slow_calls["count"] == 1, f"Expected 1 upstream call, got {slow_calls['count']}"
+                assert any(r.get("coalesced") for r in results), results
+                dedup_svc.store.close()
+            finally:
+                slow_srv.shutdown()
+                slow_srv.server_close()
+
+            # Test 18: Remember models rejecting 'temperature' (no second 400 round-trip)
+            temp_calls = {"total": 0, "with_temp": 0}
+
+            class NoTempMockHandler(BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    return
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0"))
+                    payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                    temp_calls["total"] += 1
+                    if "temperature" in payload:
+                        temp_calls["with_temp"] += 1
+                        err = b'{"error": {"message": "temperature is not supported for this model"}}'
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err)))
+                        self.end_headers()
+                        self.wfile.write(err)
+                        return
+                    resp = {
+                        "id": "notemp-1",
+                        "model": "kimi-k3.1-pro",
+                        "choices": [{"message": {"content": '{"choices": ["A"]}'}}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                    }
+                    raw = json.dumps(resp).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            notemp_srv = ThreadingHTTPServer(("127.0.0.1", 0), NoTempMockHandler)
+            notemp_port = notemp_srv.server_address[1]
+            threading.Thread(target=notemp_srv.serve_forever, daemon=True).start()
+            try:
+                notemp_cfg = {
+                    "server": {"host": "127.0.0.1", "port": 0, "access_token": ""},
+                    "request": {"timeout_seconds": 5, "max_retries": 0, "temperature": 0.1, "max_tokens": 64},
+                    "cache": {
+                        "enabled": False,
+                        "db_path": os.path.join(tmpdir, "notemp.db"),
+                        "records_dir": os.path.join(tmpdir, "notemp_records"),
+                        "ttl_seconds": 3600,
+                    },
+                    "providers": [
+                        {
+                            "name": "kimi-p",
+                            "label": "Kimi",
+                            "enabled": True,
+                            "base_url": f"http://127.0.0.1:{notemp_port}/v1",
+                            "api_key": "sk-kimi-1234567890",
+                            "model": "kimi-k3.1-pro",
+                        }
+                    ],
+                }
+                notemp_svc = BridgeService(notemp_cfg, logger)
+                r1 = notemp_svc.answer_question("第一题", "single", "A. 正确\nB. 错误")
+                r2 = notemp_svc.answer_question("第二题", "single", "A. 正确\nB. 错误")
+                assert r1.get("code") == 1 and r2.get("code") == 1
+                # First question: 1x 400 (with temperature) + 1x 200 (without temperature) = 2 calls
+                # Second question: 1x 200 directly (temperature skipped) = 1 call -> total 3 calls, with_temp == 1
+                assert temp_calls["with_temp"] == 1, f"Expected temperature sent only once, got {temp_calls}"
+                assert temp_calls["total"] == 3, f"Expected 3 total HTTP calls, got {temp_calls}"
+                notemp_svc.store.close()
+            finally:
+                notemp_srv.shutdown()
+                notemp_srv.server_close()
+
+            print("ALL 18 AUTOMATED TESTS PASSED!")
         finally:
             bridge.shutdown()
             bridge.server_close()

@@ -299,6 +299,11 @@ class BridgeService:
         self.started_at = time.time()
 
         self._stats_lock = threading.Lock()
+        self._inflight_lock = threading.Lock()
+        self._inflight: Dict[str, Dict[str, Any]] = {}
+        self._param_caps_lock = threading.Lock()
+        self._no_temp_models: set = set()
+        self._no_thinking_models: set = set()
         self.session_stats: Dict[str, int] = {
             "requests": 0,
             "cache_hits": 0,
@@ -411,6 +416,12 @@ class BridgeService:
             include_temp_param = True
             effective_temp = self.temperature
 
+        model_key = (provider["base_url"], provider["model"])
+        with self._param_caps_lock:
+            if model_key in self._no_temp_models:
+                include_temp_param = False
+            include_thinking_param = model_key not in self._no_thinking_models
+
         def build_payload(include_thinking_param: bool, with_temp: bool) -> Dict[str, Any]:
             p: Dict[str, Any] = {
                 "model": provider["model"],
@@ -427,7 +438,6 @@ class BridgeService:
             return p
 
         last_err: Optional[Exception] = None
-        include_thinking_param = True
         attempts = max(1, self.max_retries + 1)
         attempt = 0
         while attempt < attempts:
@@ -476,13 +486,22 @@ class BridgeService:
                     pass
                 # Auto-fallback if a third-party relay rejects 'enable_thinking'
                 if e.code == 400 and include_thinking_param and "enable_thinking" in err_body.lower():
+                    with self._param_caps_lock:
+                        self._no_thinking_models.add(model_key)
+                    self.logger.info(
+                        "[%s/%s] 模型不支持 enable_thinking，已自动省略并记住该模型",
+                        provider["name"],
+                        provider["model"],
+                    )
                     include_thinking_param = False
                     attempt -= 1
                     continue
                 # Auto-fallback if a model (e.g., kimi-k3, o1/o3) rejects custom 'temperature'
                 if e.code == 400 and include_temp_param and "temperature" in err_body.lower():
+                    with self._param_caps_lock:
+                        self._no_temp_models.add(model_key)
                     self.logger.info(
-                        "[%s/%s] 模型不支持自定义 temperature，已自动省略该参数重试",
+                        "[%s/%s] 模型不支持自定义 temperature，已自动省略并记住该模型（后续请求将直接跳过）",
                         provider["name"],
                         provider["model"],
                     )
@@ -559,118 +578,194 @@ class BridgeService:
                     "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
                 }
 
-        # 2. Select provider order (with automatic vision routing when images exist)
-        candidates = list(self.providers)
-        if preferred_provider:
-            preferred = [p for p in candidates if p["name"] == preferred_provider]
-            if not preferred:
-                return {"code": 0, "msg": f"未找到已启用的线路: {preferred_provider}"}
-            candidates = preferred
-        elif norm_images:
-            vision_providers = [p for p in candidates if p.get("supports_vision")]
-            text_providers = [p for p in candidates if not p.get("supports_vision")]
-            if vision_providers:
-                candidates = vision_providers + text_providers
-            else:
-                self.logger.warning(
-                    "检测到带图题目（%d张图），但当前未勾选任何“支持图片/多模态”线路，将降级为纯文本作答。",
-                    len(norm_images),
-                )
+        # 1.5 In-flight deduplication for concurrent identical requests (prevents double billing & overwrite)
+        inflight_key: Optional[str] = None
+        my_inflight: Optional[Dict[str, Any]] = None
+        if not bypass_cache and not preferred_provider:
+            inflight_key = SQLiteCache.make_key(question, norm_type, options, norm_images)
+            existing_inflight: Optional[Dict[str, Any]] = None
+            with self._inflight_lock:
+                existing_inflight = self._inflight.get(inflight_key)
+                if existing_inflight is None:
+                    # Double-check cache inside lock in case a peer just finished and wrote to cache
+                    if self.cache:
+                        hit2 = self.cache.get(question, norm_type, options, norm_images)
+                        if hit2:
+                            with self._stats_lock:
+                                self.session_stats["cache_hits"] += 1
+                            elapsed = time.time() - t0
+                            self.logger.info(
+                                "[缓存命中] (%s%s) %s -> %s (%.2fs | 0 Token)",
+                                norm_type,
+                                f"+{len(norm_images)}图" if norm_images else "",
+                                question[:40],
+                                hit2["answer"][:50],
+                                elapsed,
+                            )
+                            return {
+                                "code": 1,
+                                "question": question,
+                                "answer": hit2["answer"],
+                                "provider": hit2["provider"],
+                                "model": hit2["model"],
+                                "cached": True,
+                                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                            }
+                    my_inflight = {"event": threading.Event(), "result": None}
+                    self._inflight[inflight_key] = my_inflight
 
-        if not candidates:
-            return {"code": 0, "msg": "没有可用的 API 线路，请检查 config.json 中的 api_key 配置"}
+            if existing_inflight is not None:
+                existing_inflight["event"].wait()
+                shared = existing_inflight.get("result")
+                if isinstance(shared, dict) and shared.get("code") == 1:
+                    with self._stats_lock:
+                        self.session_stats["cache_hits"] += 1
+                    elapsed = time.time() - t0
+                    self.logger.info(
+                        "[并发合并] (%s) %s -> %s (%.2fs | 共享同题结果，0 Token)",
+                        norm_type,
+                        question[:40],
+                        str(shared.get("answer", ""))[:50],
+                        elapsed,
+                    )
+                    return {
+                        "code": 1,
+                        "question": question,
+                        "answer": shared["answer"],
+                        "provider": shared.get("provider", ""),
+                        "model": shared.get("model", ""),
+                        "cached": True,
+                        "coalesced": True,
+                        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                    }
+                if isinstance(shared, dict):
+                    return dict(shared)
 
-        parsed_options = parse_options(options)
-
-        errors: List[str] = []
-        for provider in candidates:
-            use_images = norm_images if provider.get("supports_vision") else []
-            messages = build_messages(question, norm_type, parsed_options, images=use_images)
-            try:
-                raw_reply, returned_model, usage = self._call_openai_compat(provider, messages)
-                final_answer = extract_final_answer(raw_reply, norm_type, parsed_options)
-                if not final_answer:
-                    raise RuntimeError("解析后答案为空")
-
-                with self._stats_lock:
-                    self.session_stats["prompt_tokens"] += usage["prompt_tokens"]
-                    self.session_stats["completion_tokens"] += usage["completion_tokens"]
-                    self.session_stats["total_tokens"] += usage["total_tokens"]
-
-                if self.cache:
-                    self.cache.set(
-                        question=question,
-                        answer=final_answer,
-                        qtype=norm_type,
-                        options=options,
-                        provider=provider["name"],
-                        model=returned_model,
-                        images=norm_images,
+        result_payload: Dict[str, Any] = {"code": 0, "msg": "未知错误"}
+        try:
+            # 2. Select provider order (with automatic vision routing when images exist)
+            candidates = list(self.providers)
+            if preferred_provider:
+                preferred = [p for p in candidates if p["name"] == preferred_provider]
+                if not preferred:
+                    result_payload = {"code": 0, "msg": f"未找到已启用的线路: {preferred_provider}"}
+                    return result_payload
+                candidates = preferred
+            elif norm_images:
+                vision_providers = [p for p in candidates if p.get("supports_vision")]
+                text_providers = [p for p in candidates if not p.get("supports_vision")]
+                if vision_providers:
+                    candidates = vision_providers + text_providers
+                else:
+                    self.logger.warning(
+                        "检测到带图题目（%d张图），但当前未勾选任何“支持图片/多模态”线路，将降级为纯文本作答。",
+                        len(norm_images),
                     )
 
+            if not candidates:
+                result_payload = {"code": 0, "msg": "没有可用的 API 线路，请检查 config.json 中的 api_key 配置"}
+                return result_payload
+
+            parsed_options = parse_options(options)
+
+            errors: List[str] = []
+            for provider in candidates:
+                use_images = norm_images if provider.get("supports_vision") else []
+                messages = build_messages(question, norm_type, parsed_options, images=use_images)
                 try:
-                    append_daily_record(
-                        records_dir=self.records_dir,
-                        question=question,
-                        qtype=norm_type,
-                        options=options,
-                        answer=final_answer,
-                        provider=provider["name"],
-                        model=returned_model or provider["model"],
-                        keep_days=self.records_keep_days,
+                    raw_reply, returned_model, usage = self._call_openai_compat(provider, messages)
+                    final_answer = extract_final_answer(raw_reply, norm_type, parsed_options)
+                    if not final_answer:
+                        raise RuntimeError("解析后答案为空")
+
+                    with self._stats_lock:
+                        self.session_stats["prompt_tokens"] += usage["prompt_tokens"]
+                        self.session_stats["completion_tokens"] += usage["completion_tokens"]
+                        self.session_stats["total_tokens"] += usage["total_tokens"]
+
+                    if self.cache:
+                        self.cache.set(
+                            question=question,
+                            answer=final_answer,
+                            qtype=norm_type,
+                            options=options,
+                            provider=provider["name"],
+                            model=returned_model,
+                            images=norm_images,
+                        )
+
+                    try:
+                        append_daily_record(
+                            records_dir=self.records_dir,
+                            question=question,
+                            qtype=norm_type,
+                            options=options,
+                            answer=final_answer,
+                            provider=provider["name"],
+                            model=returned_model or provider["model"],
+                            keep_days=self.records_keep_days,
+                        )
+                    except Exception:
+                        pass
+
+                    elapsed = time.time() - t0
+                    try:
+                        self.store.record_usage(
+                            provider=provider["name"],
+                            model=returned_model or provider["model"],
+                            qtype=norm_type,
+                            cached=False,
+                            used_vision=bool(use_images),
+                            prompt_tokens=usage["prompt_tokens"],
+                            completion_tokens=usage["completion_tokens"],
+                            total_tokens=usage["total_tokens"],
+                            latency_ms=int(elapsed * 1000),
+                        )
+                    except Exception:
+                        pass
+                    model_note = provider["model"]
+                    if returned_model and returned_model != provider["model"]:
+                        model_note = f"{provider['model']} -> 实际:{returned_model}"
+
+                    img_tag = f"+{len(use_images)}图" if use_images else ("(降级纯文)" if norm_images else "")
+                    tok_str = f"{usage['total_tokens']} Token" if usage["total_tokens"] > 0 else "Token未知"
+                    self.logger.info(
+                        "[%s/%s] (%s%s) %s -> %s (%.2fs | %s)",
+                        provider["name"],
+                        model_note,
+                        norm_type,
+                        img_tag,
+                        question[:38],
+                        final_answer[:60],
+                        elapsed,
+                        tok_str,
                     )
-                except Exception:
-                    pass
+                    result_payload = {
+                        "code": 1,
+                        "question": question,
+                        "answer": final_answer,
+                        "provider": provider["name"],
+                        "model": provider["model"],
+                        "returned_model": returned_model,
+                        "used_vision": bool(use_images),
+                        "usage": usage,
+                        "cached": False,
+                    }
+                    return result_payload
+                except Exception as e:
+                    err_msg = f"{provider['name']}: {e}"
+                    errors.append(err_msg)
+                    self.logger.warning("线路调用失败，尝试切换下一条 -> %s", err_msg)
 
-                elapsed = time.time() - t0
-                try:
-                    self.store.record_usage(
-                        provider=provider["name"],
-                        model=returned_model or provider["model"],
-                        qtype=norm_type,
-                        cached=False,
-                        used_vision=bool(use_images),
-                        prompt_tokens=usage["prompt_tokens"],
-                        completion_tokens=usage["completion_tokens"],
-                        total_tokens=usage["total_tokens"],
-                        latency_ms=int(elapsed * 1000),
-                    )
-                except Exception:
-                    pass
-                model_note = provider["model"]
-                if returned_model and returned_model != provider["model"]:
-                    model_note = f"{provider['model']} -> 实际:{returned_model}"
-
-                img_tag = f"+{len(use_images)}图" if use_images else ("(降级纯文)" if norm_images else "")
-                tok_str = f"{usage['total_tokens']} Token" if usage["total_tokens"] > 0 else "Token未知"
-                self.logger.info(
-                    "[%s/%s] (%s%s) %s -> %s (%.2fs | %s)",
-                    provider["name"],
-                    model_note,
-                    norm_type,
-                    img_tag,
-                    question[:38],
-                    final_answer[:60],
-                    elapsed,
-                    tok_str,
-                )
-                return {
-                    "code": 1,
-                    "question": question,
-                    "answer": final_answer,
-                    "provider": provider["name"],
-                    "model": provider["model"],
-                    "returned_model": returned_model,
-                    "used_vision": bool(use_images),
-                    "usage": usage,
-                    "cached": False,
-                }
-            except Exception as e:
-                err_msg = f"{provider['name']}: {e}"
-                errors.append(err_msg)
-                self.logger.warning("线路调用失败，尝试切换下一条 -> %s", err_msg)
-
-        return {"code": 0, "msg": "所有线路均调用失败: " + " | ".join(errors)}
+            result_payload = {"code": 0, "msg": "所有线路均调用失败: " + " | ".join(errors)}
+            return result_payload
+        finally:
+            if my_inflight is not None and inflight_key is not None:
+                my_inflight["result"] = result_payload
+                with self._inflight_lock:
+                    if self._inflight.get(inflight_key) is my_inflight:
+                        del self._inflight[inflight_key]
+                my_inflight["event"].set()
 
 
 def create_handler_class(service: BridgeService):
